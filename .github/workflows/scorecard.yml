@@ -5,9 +5,6 @@ name: Scorecard
 on:
   push:
     branches: [main]
-  # Monthly: the repo is not active.
-  schedule:
-    - cron: '30 6 1 * *'
 
 # Exception to the "contents: read" rule elsewhere: the action's documented permission block.
 permissions: read-all
