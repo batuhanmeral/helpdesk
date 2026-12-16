@@ -1,6 +1,8 @@
 from django import forms
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404, redirect
 from django.views.decorators.http import require_POST
@@ -10,7 +12,12 @@ from django.http import JsonResponse, HttpResponseForbidden
 from django.contrib import messages
 
 from identity.models import User, Role
-from identity.views import AdminRequiredMixin, ManagerOrAdminRequiredMixin
+from identity.views import (
+    AdminRequiredMixin,
+    ManagerOrAdminRequiredMixin,
+    _active_admin_pks_for_update,
+    _parse_pk,
+)
 from identity.audit import audit_log, AuditCategory
 
 from .models import Department, Category
@@ -101,10 +108,11 @@ class DepartmentCreateView(AdminRequiredMixin, CreateView):
     success_url = reverse_lazy('departments:department_list')
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.DEPARTMENT,
-                  f'Departman oluşturuldu: {self.object.name}',
-                  target=self.object, department=self.object)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.DEPARTMENT,
+                      f'Departman oluşturuldu: {self.object.name}',
+                      target=self.object, department=self.object)
         messages.success(self.request, f'"{self.object.name}" departmanı başarıyla oluşturuldu.')
         return response
 
@@ -115,21 +123,24 @@ class DepartmentUpdateView(ManagerOrAdminRequiredMixin, UpdateView):
     template_name = 'departments/department_form.html'
     form_class = DepartmentForm
 
-    def dispatch(self, request, *args, **kwargs):
-        response = super().dispatch(request, *args, **kwargs)
-        if hasattr(self, 'object') and request.user.role == Role.MANAGER:
-            if request.user.department_id != self.object.pk:
-                return HttpResponseForbidden('Bu departmanı düzenleme yetkiniz yok.')
-        return response
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        if user.role == Role.MANAGER:
+            if not user.department_id:
+                return qs.none()
+            qs = qs.filter(pk=user.department_id)
+        return qs
 
     def get_success_url(self):
         return reverse_lazy('departments:department_detail', kwargs={'pk': self.object.pk})
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.DEPARTMENT,
-                  f'Departman güncellendi: {self.object.name}',
-                  target=self.object, department=self.object)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.DEPARTMENT,
+                      f'Departman güncellendi: {self.object.name}',
+                      target=self.object, department=self.object)
         messages.success(self.request, f'"{self.object.name}" departmanı başarıyla güncellendi.')
         return response
 
@@ -143,11 +154,23 @@ class DepartmentDeleteView(AdminRequiredMixin, DeleteView):
 
     def form_valid(self, form):
         department_name = self.object.name
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.DEPARTMENT,
-                  f'Departman silindi: {department_name}', target=department_name)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.DEPARTMENT,
+                      f'Departman silindi: {department_name}', target=department_name)
         messages.success(self.request, f'"{department_name}" departmanı başarıyla silindi.')
         return response
+
+
+class CategoryScopeMixin:
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        if user.role == Role.MANAGER:
+            if not user.department_id:
+                return qs.none()
+            qs = qs.filter(department__isnull=False, department_id=user.department_id)
+        return qs
 
 
 # Kategori oluşturma — Manager veya Admin (departmana bağlı)
@@ -156,26 +179,44 @@ class CategoryCreateView(ManagerOrAdminRequiredMixin, CreateView):
     template_name = 'departments/category_form.html'
     fields = ['name', 'description']
 
+    def _get_scoped_department(self):
+        department = get_object_or_404(Department, pk=self.kwargs['dept_pk'])
+        user = self.request.user
+        if user.role == Role.MANAGER and (
+            not user.department_id or user.department_id != department.pk
+        ):
+            raise PermissionDenied('Bu departmanda kategori oluşturma yetkiniz yok.')
+        return department
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return self.handle_no_permission()
+        if request.user.role not in (Role.MANAGER, Role.ADMIN):
+            return HttpResponseForbidden('Bu sayfaya erişim yetkiniz bulunmamaktadır.')
+        self.department = self._get_scoped_department()
+        return super().dispatch(request, *args, **kwargs)
+
     def form_valid(self, form):
-        form.instance.department_id = self.kwargs['dept_pk']
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.CATEGORY,
-                  f'Kategori oluşturuldu: {self.object.name}',
-                  target=self.object, department=self.object.department)
+        form.instance.department = self.department
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.CATEGORY,
+                      f'Kategori oluşturuldu: {self.object.name}',
+                      target=self.object, department=self.object.department)
         messages.success(self.request, f'"{self.object.name}" kategorisi başarıyla oluşturuldu.')
         return response
 
     def get_success_url(self):
-        return reverse_lazy('departments:department_detail', kwargs={'pk': self.kwargs['dept_pk']})
+        return reverse_lazy('departments:department_detail', kwargs={'pk': self.department.pk})
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['department'] = get_object_or_404(Department, pk=self.kwargs['dept_pk'])
+        context['department'] = self.department
         return context
 
 
 # Kategori güncelleme — Manager veya Admin
-class CategoryUpdateView(ManagerOrAdminRequiredMixin, UpdateView):
+class CategoryUpdateView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, UpdateView):
     model = Category
     template_name = 'departments/category_form.html'
     fields = ['name', 'description']
@@ -184,10 +225,11 @@ class CategoryUpdateView(ManagerOrAdminRequiredMixin, UpdateView):
         return reverse_lazy('departments:department_detail', kwargs={'pk': self.object.department_id})
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.CATEGORY,
-                  f'Kategori güncellendi: {self.object.name}',
-                  target=self.object, department=self.object.department)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.CATEGORY,
+                      f'Kategori güncellendi: {self.object.name}',
+                      target=self.object, department=self.object.department)
         messages.success(self.request, f'"{self.object.name}" kategorisi başarıyla güncellendi.')
         return response
 
@@ -198,7 +240,7 @@ class CategoryUpdateView(ManagerOrAdminRequiredMixin, UpdateView):
 
 
 # Kategori silme — Manager veya Admin
-class CategoryDeleteView(ManagerOrAdminRequiredMixin, DeleteView):
+class CategoryDeleteView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, DeleteView):
     model = Category
     template_name = 'departments/category_confirm_delete.html'
     context_object_name = 'category'
@@ -209,10 +251,11 @@ class CategoryDeleteView(ManagerOrAdminRequiredMixin, DeleteView):
     def form_valid(self, form):
         category_name = self.object.name
         dept = self.object.department
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.CATEGORY,
-                  f'Kategori silindi: {category_name}',
-                  target=category_name, department=dept)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.CATEGORY,
+                      f'Kategori silindi: {category_name}',
+                      target=category_name, department=dept)
         messages.success(self.request, f'"{category_name}" kategorisi başarıyla silindi.')
         return response
 
@@ -243,22 +286,28 @@ def department_add_personnel(request, pk):
         messages.error(request, 'Lütfen bir personel seçin.')
         return redirect('departments:department_detail', pk=pk)
 
-    try:
-        user = User.objects.get(
-            pk=user_id,
-            role=Role.AGENT,
-            department__isnull=True,
-            is_active=True,
-        )
-    except User.DoesNotExist:
+    user_pk = _parse_pk(user_id)
+    if user_pk is None:
         messages.error(request, 'Seçilen kullanıcı uygun değil veya zaten bir departmana atanmış.')
         return redirect('departments:department_detail', pk=pk)
 
-    user.department = department
-    user.save(update_fields=['department'])
-    audit_log(request, AuditCategory.DEPARTMENT,
-              f'Personel eklendi: {user.username} → {department.name}',
-              target=user, department=department)
+    with transaction.atomic():
+        try:
+            user = User.objects.select_for_update(of=('self',)).get(
+                pk=user_pk,
+                role=Role.AGENT,
+                department__isnull=True,
+                is_active=True,
+            )
+        except User.DoesNotExist:
+            messages.error(request, 'Seçilen kullanıcı uygun değil veya zaten bir departmana atanmış.')
+            return redirect('departments:department_detail', pk=pk)
+
+        user.department = department
+        user.save(update_fields=['department'])
+        audit_log(request, AuditCategory.DEPARTMENT,
+                  f'Personel eklendi: {user.username} → {department.name}',
+                  target=user, department=department)
     messages.success(
         request,
         f'"{user.get_full_name() or user.username}" "{department.name}" departmanına eklendi.',
@@ -280,32 +329,42 @@ def department_change_member_role(request, pk, user_pk):
     if not (is_admin or is_dept_manager):
         return HttpResponseForbidden('Bu departmanda rol değiştirme yetkiniz yok.')
 
-    target_user = get_object_or_404(User, pk=user_pk, department=department)
+    with transaction.atomic():
+        active_admin_pks = _active_admin_pks_for_update()
+        target_user = get_object_or_404(
+            User.objects.select_for_update(of=('self',)),
+            pk=user_pk,
+            department=department,
+        )
 
-    if target_user == request.user:
-        messages.warning(request, 'Kendi rolünüzü değiştiremezsiniz.')
-        return redirect('departments:department_detail', pk=pk)
+        if target_user == request.user:
+            messages.warning(request, 'Kendi rolünüzü değiştiremezsiniz.')
+            return redirect('departments:department_detail', pk=pk)
 
-    new_role = request.POST.get('role', '')
-    if new_role not in (Role.EMPLOYEE, Role.AGENT, Role.MANAGER):
-        messages.error(request, 'Geçersiz rol.')
-        return redirect('departments:department_detail', pk=pk)
+        new_role = request.POST.get('role', '')
+        if new_role not in (Role.EMPLOYEE, Role.AGENT, Role.MANAGER):
+            messages.error(request, 'Geçersiz rol.')
+            return redirect('departments:department_detail', pk=pk)
 
-    if target_user.role == new_role:
-        messages.info(request, f'{target_user.get_full_name() or target_user.username} zaten bu rolde.')
-        return redirect('departments:department_detail', pk=pk)
+        if target_user.role == new_role:
+            messages.info(request, f'{target_user.get_full_name() or target_user.username} zaten bu rolde.')
+            return redirect('departments:department_detail', pk=pk)
 
-    if target_user.role == Role.MANAGER and not is_admin:
-        return HttpResponseForbidden('Yöneticilerin rolünü sadece Admin değiştirebilir.')
+        if target_user.role in (Role.MANAGER, Role.ADMIN) and not is_admin:
+            return HttpResponseForbidden('Yönetici ve Admin rollerini sadece Admin değiştirebilir.')
 
-    old_role = target_user.get_role_display()
-    target_user.role = new_role
-    target_user.save(update_fields=['role'])
+        if target_user.pk in active_admin_pks and len(active_admin_pks) <= 1:
+            messages.error(request, 'Sistemdeki son aktif adminin rolü değiştirilemez.')
+            return redirect('departments:department_detail', pk=pk)
 
-    new_role_display = dict(Role.choices).get(new_role, new_role)
-    audit_log(request, AuditCategory.USER,
-              f'Kullanıcı rolü değiştirildi: {target_user.username} ({old_role} → {new_role_display})',
-              target=target_user, department=department)
+        old_role = target_user.get_role_display()
+        target_user.role = new_role
+        target_user.save(update_fields=['role'])
+
+        new_role_display = dict(Role.choices).get(new_role, new_role)
+        audit_log(request, AuditCategory.USER,
+                  f'Kullanıcı rolü değiştirildi: {target_user.username} ({old_role} → {new_role_display})',
+                  target=target_user, department=department)
     messages.success(
         request,
         f'"{target_user.get_full_name() or target_user.username}" rolü '
