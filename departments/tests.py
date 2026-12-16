@@ -9,49 +9,50 @@ from identity.models import AuditLog, Role, User
 
 
 class DepartmentAccessControlTests(TestCase):
-    def setUp(self):
-        self.dept_a = Department.objects.create(name='Bilgi Islem', description='IT')
-        self.dept_b = Department.objects.create(name='Muhasebe', description='Finance')
-        self.cat_a = Category.objects.create(department=self.dept_a, name='Ag', description='Network')
-        self.cat_b = Category.objects.create(department=self.dept_b, name='Fatura', description='Invoice')
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept_a = Department.objects.create(name='Bilgi Islem', description='IT')
+        cls.dept_b = Department.objects.create(name='Muhasebe', description='Finance')
+        cls.cat_a = Category.objects.create(department=cls.dept_a, name='Ag', description='Network')
+        cls.cat_b = Category.objects.create(department=cls.dept_b, name='Fatura', description='Invoice')
 
-        self.admin = User.objects.create_user(
+        cls.admin = User.objects.create_user(
             username='admin1',
             password='StrongPassword!23',
             role=Role.ADMIN,
-            department=self.dept_a,
+            department=cls.dept_a,
         )
-        self.admin2 = User.objects.create_user(
+        cls.admin2 = User.objects.create_user(
             username='admin2',
             password='StrongPassword!23',
             role=Role.ADMIN,
-            department=self.dept_a,
+            department=cls.dept_a,
         )
-        self.manager_a = User.objects.create_user(
+        cls.manager_a = User.objects.create_user(
             username='manager_a',
             password='StrongPassword!23',
             role=Role.MANAGER,
-            department=self.dept_a,
+            department=cls.dept_a,
         )
-        self.manager_a2 = User.objects.create_user(
+        cls.manager_a2 = User.objects.create_user(
             username='manager_a2',
             password='StrongPassword!23',
             role=Role.MANAGER,
-            department=self.dept_a,
+            department=cls.dept_a,
         )
-        self.manager_no_dept = User.objects.create_user(
+        cls.manager_no_dept = User.objects.create_user(
             username='manager_none',
             password='StrongPassword!23',
             role=Role.MANAGER,
             department=None,
         )
-        self.agent_a = User.objects.create_user(
+        cls.agent_a = User.objects.create_user(
             username='agent_a',
             password='StrongPassword!23',
             role=Role.AGENT,
-            department=self.dept_a,
+            department=cls.dept_a,
         )
-        self.free_agent = User.objects.create_user(
+        cls.free_agent = User.objects.create_user(
             username='free_agent',
             password='StrongPassword!23',
             role=Role.AGENT,
