@@ -4,7 +4,10 @@ from django.contrib.auth import authenticate, login, logout, update_session_auth
 from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.password_validation import validate_password
+from django.db import transaction
 from django.shortcuts import redirect, get_object_or_404
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 from django.views.generic import TemplateView, FormView, ListView, DetailView, CreateView, UpdateView
 from django.urls import reverse_lazy
@@ -94,6 +97,44 @@ def _build_user_resolution_stats(profile_user):
 
 
 PHONE_DIGIT_COUNT = 11
+_MAX_PK = (1 << 63) - 1
+
+
+def _parse_pk(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text.isascii() or not text.isdigit():
+        return None
+    pk = int(text)
+    if pk <= 0 or pk > _MAX_PK:
+        return None
+    return pk
+
+
+def _clean_phone_value(phone):
+    phone = (phone or '').strip()
+    if not phone:
+        return None
+    digits = re.sub(r'\D', '', phone)
+    if len(digits) != PHONE_DIGIT_COUNT:
+        raise forms.ValidationError(
+            f'Telefon numarası {PHONE_DIGIT_COUNT} haneli olmalıdır (ör. 05XX XXX XX XX).'
+        )
+    if not digits.startswith('0'):
+        raise forms.ValidationError('Telefon numarası "0" ile başlamalıdır.')
+    return digits
+
+
+def _active_admin_pks_for_update():
+    # Evaluate without .count(): PostgreSQL forbids FOR UPDATE with aggregates.
+    return set(
+        User.objects
+        .select_for_update(of=('self',))
+        .filter(role=Role.ADMIN, is_active=True)
+        .order_by('pk')
+        .values_list('pk', flat=True)
+    )
 
 # Kullanıcı giriş formu
 class LoginForm(forms.Form):
@@ -128,25 +169,35 @@ class LoginView(FormView):
             login(self.request, user)
             audit_log(self.request, AuditCategory.AUTH, 'Giriş başarılı', actor=user, target=user)
             messages.success(self.request, f'Hoş geldiniz, {user.get_full_name() or user.username}!')
-            next_url = self.request.GET.get('next', self.get_success_url())
+            next_url = self.request.POST.get('next') or self.request.GET.get('next', '')
+            if not url_has_allowed_host_and_scheme(
+                next_url,
+                allowed_hosts={self.request.get_host()},
+                require_https=self.request.is_secure(),
+            ):
+                next_url = self.get_success_url()
             return redirect(next_url)
         else:
             try:
                 existing = User.objects.get(username=username)
+            except User.DoesNotExist:
+                # Match the extra hash on known users to avoid timing differences.
+                User().set_password(password)
                 audit_log(self.request, AuditCategory.AUTH,
-                          f'Başarısız giriş denemesi (kullanıcı: {username})',
+                          'Başarısız giriş denemesi (bilinmeyen kullanıcı)',
+                          actor=None)
+            else:
+                password_matches = existing.check_password(password)
+                audit_log(self.request, AuditCategory.AUTH,
+                          f'Başarısız giriş denemesi (kullanıcı: {existing.username})',
                           actor=None, target=existing)
-                if not existing.is_active:
+                if not existing.is_active and password_matches:
                     messages.warning(
                         self.request,
                         'Hesabınız henüz admin tarafından onaylanmamıştır. '
                         'Lütfen onay sürecini bekleyin.',
                     )
                     return self.form_invalid(form)
-            except User.DoesNotExist:
-                audit_log(self.request, AuditCategory.AUTH,
-                          f'Başarısız giriş denemesi (bilinmeyen kullanıcı: {username})',
-                          actor=None)
             messages.error(self.request, 'Geçersiz kullanıcı adı veya şifre.')
             return self.form_invalid(form)
 
@@ -157,6 +208,7 @@ class LoginView(FormView):
 
 
 # Kullanıcı çıkış işlemi
+@require_POST
 def logout_view(request):
     actor = request.user if request.user.is_authenticated else None
     if actor:
@@ -204,7 +256,7 @@ class RegisterForm(forms.ModelForm):
     class Meta:
         model = User
         fields = ['username', 'first_name', 'last_name', 'email', 'phone',
-                  'role', 'department']
+                  'department']
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -217,24 +269,7 @@ class RegisterForm(forms.ModelForm):
         return username
 
     def clean_phone(self):
-        phone = self.cleaned_data.get('phone', '') or ''
-        phone = phone.strip()
-        if not phone:
-            return None
-        digits = re.sub(r'\D', '', phone)
-        if len(digits) != PHONE_DIGIT_COUNT:
-            raise forms.ValidationError(
-                f'Telefon numarası {PHONE_DIGIT_COUNT} haneli olmalıdır (ör. 05XX XXX XX XX).'
-            )
-        if not digits.startswith('0'):
-            raise forms.ValidationError('Telefon numarası "0" ile başlamalıdır.')
-        return digits
-
-    def clean_password(self):
-        password = self.cleaned_data.get('password', '')
-        if len(password) < 8:
-            raise forms.ValidationError('Şifre en az 8 karakter olmalıdır.')
-        return password
+        return _clean_phone_value(self.cleaned_data.get('phone'))
 
     def clean_password_confirm(self):
         password = self.cleaned_data.get('password')
@@ -249,13 +284,19 @@ class RegisterForm(forms.ModelForm):
             raise forms.ValidationError('Admin rolü kayıt sırasında seçilemez.')
         return role
 
+    def _post_clean(self):
+        super()._post_clean()
+        password = self.cleaned_data.get('password')
+        if password:
+            try:
+                validate_password(password, self.instance)
+            except forms.ValidationError as error:
+                self.add_error('password', error)
+
     def save(self, commit=True):
         user = super().save(commit=False)
         user.set_password(self.cleaned_data['password'])
-        if not self.cleaned_data.get('role'):
-            user.role = Role.EMPLOYEE
-        if user.role == Role.ADMIN:
-            user.role = Role.EMPLOYEE
+        user.role = Role.EMPLOYEE
         user.is_active = False
         if commit:
             user.save()
@@ -268,26 +309,29 @@ class RegisterView(FormView):
     success_url = reverse_lazy('identity:login')
 
     def form_valid(self, form):
-        new_user = form.save()
-        request_summary = f'rol: {new_user.get_role_display()}'
-        if new_user.department:
-            request_summary += f', departman: {new_user.department.name}'
-        audit_log(self.request, AuditCategory.USER,
-                  f'Yeni kullanıcı kaydı (onay bekliyor): {new_user.username} ({request_summary})',
-                  actor=None, target=new_user)
-        admins = User.objects.filter(role=Role.ADMIN, is_active=True)
-        full_name = new_user.get_full_name() or new_user.username
-        Notification.objects.bulk_create([
-            Notification(
-                recipient=admin,
-                ticket=None,
-                message=(
-                    f'Yeni kullanıcı kaydı: "{full_name}" (@{new_user.username}) — '
-                    f'{request_summary}. Onayınızı bekliyor.'
-                ),
-            )
-            for admin in admins
-        ])
+        requested_role = form.cleaned_data.get('role') or Role.EMPLOYEE
+        requested_role_label = Role(requested_role).label
+        with transaction.atomic():
+            new_user = form.save()
+            request_summary = f'istenen rol: {requested_role_label}'
+            if new_user.department:
+                request_summary += f', departman: {new_user.department.name}'
+            audit_log(self.request, AuditCategory.USER,
+                      f'Yeni kullanıcı kaydı (onay bekliyor): {new_user.username} ({request_summary})',
+                      actor=None, target=new_user)
+            admins = User.objects.filter(role=Role.ADMIN, is_active=True)
+            full_name = new_user.get_full_name() or new_user.username
+            Notification.objects.bulk_create([
+                Notification(
+                    recipient=admin,
+                    ticket=None,
+                    message=(
+                        f'Yeni kullanıcı kaydı: "{full_name}" (@{new_user.username}), '
+                        f'{request_summary}. Onayınızı bekliyor.'
+                    ),
+                )
+                for admin in admins
+            ])
         messages.success(
             self.request,
             'Kayıt başarılı! Hesabınız admin onayına gönderildi. '
@@ -306,37 +350,33 @@ class ProfileView(LoginRequiredMixin, TemplateView):
     template_name = 'identity/profile.html'
 
 
+class ProfileForm(forms.ModelForm):
+    class Meta:
+        model = User
+        fields = ['first_name', 'last_name', 'email', 'phone', 'avatar']
+
+    def clean_phone(self):
+        return _clean_phone_value(self.cleaned_data.get('phone'))
+
+
 # Kullanıcı bilgilerini güncelleme
 @login_required
 def profile_update_view(request):
     if request.method != 'POST':
         return redirect('identity:profile')
 
-    user = request.user
-    phone_raw = request.POST.get('phone', '').strip()
-    phone_value = None
-    if phone_raw:
-        digits = re.sub(r'\D', '', phone_raw)
-        if len(digits) != PHONE_DIGIT_COUNT or not digits.startswith('0'):
-            messages.error(
-                request,
-                f'Telefon numarası {PHONE_DIGIT_COUNT} haneli olmalı ve "0" ile başlamalıdır.',
-            )
-            return redirect('identity:profile')
-        phone_value = digits
+    # Bind to a fresh row so failed validation cannot mutate request.user in memory.
+    user_instance = User.objects.get(pk=request.user.pk)
+    form = ProfileForm(request.POST, request.FILES, instance=user_instance)
+    if not form.is_valid():
+        for errors in form.errors.values():
+            for error in errors:
+                messages.error(request, f'{error}')
+        return redirect('identity:profile')
 
-    user.first_name = request.POST.get('first_name', '').strip()
-    user.last_name = request.POST.get('last_name', '').strip()
-    user.email = request.POST.get('email', '').strip()
-    user.phone = phone_value
-    update_fields = ['first_name', 'last_name', 'email', 'phone']
-
-    if 'avatar' in request.FILES:
-        user.avatar = request.FILES['avatar']
-        update_fields.append('avatar')
-
-    user.save(update_fields=update_fields)
-    audit_log(request, AuditCategory.USER, 'Profil bilgileri güncellendi', target=user)
+    with transaction.atomic():
+        user = form.save()
+        audit_log(request, AuditCategory.USER, 'Profil bilgileri güncellendi', target=user)
     messages.success(request, 'Profil bilgileriniz başarıyla güncellendi.')
     return redirect('identity:profile')
 
@@ -349,9 +389,10 @@ def password_change_view(request):
 
     form = PasswordChangeForm(user=request.user, data=request.POST)
     if form.is_valid():
-        user = form.save()
+        with transaction.atomic():
+            user = form.save()
+            audit_log(request, AuditCategory.AUTH, 'Şifre değiştirildi', target=user)
         update_session_auth_hash(request, user)
-        audit_log(request, AuditCategory.AUTH, 'Şifre değiştirildi', target=user)
         messages.success(request, 'Şifreniz başarıyla değiştirildi.')
     else:
         for field, errors in form.errors.items():
@@ -365,15 +406,21 @@ def password_change_view(request):
 @login_required
 @require_POST
 def profile_delete_view(request):
-    user = request.user
-    username = user.username
+    username = request.user.username
 
-    user.is_active = False
-    user.save(update_fields=['is_active'])
-    audit_log(request, AuditCategory.USER, 'Kullanıcı kendi hesabını deaktif etti',
-              actor=user, target=user)
+    with transaction.atomic():
+        active_admin_pks = _active_admin_pks_for_update()
+        user = User.objects.select_for_update(of=('self',)).get(pk=request.user.pk)
+        if user.pk in active_admin_pks and len(active_admin_pks) <= 1:
+            messages.error(request, 'Sistemdeki son aktif admin hesabı silinemez veya deaktif edilemez.')
+            return redirect('identity:profile')
+
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        audit_log(request, AuditCategory.USER, 'Kullanıcı kendi hesabını deaktif etti',
+                  actor=user, target=user)
+
     logout(request)
-
     messages.info(request, f'"{username}" hesabınız başarıyla silindi.')
     return redirect('identity:login')
 
@@ -420,8 +467,9 @@ class UserListView(AdminRequiredMixin, ListView):
             qs = qs.filter(role=role_filter)
 
         department_filter = self.request.GET.get('department')
-        if department_filter and department_filter.isdigit():
-            qs = qs.filter(department_id=int(department_filter))
+        dept_pk = _parse_pk(department_filter)
+        if dept_pk is not None:
+            qs = qs.filter(department_id=dept_pk)
         elif department_filter == 'none':
             qs = qs.filter(department__isnull=True)
 
@@ -461,7 +509,9 @@ class UserListView(AdminRequiredMixin, ListView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['pending_count'] = User.objects.filter(is_active=False).count()
+        context['pending_count'] = User.objects.filter(
+            is_active=False, last_login__isnull=True,
+        ).count()
 
         context['role_choices'] = Role.choices
         context['departments'] = Department.objects.order_by('name')
@@ -519,6 +569,15 @@ class UserCreateForm(forms.ModelForm):
         model = User
         fields = ['username', 'first_name', 'last_name', 'email', 'phone', 'role', 'department']
 
+    def _post_clean(self):
+        super()._post_clean()
+        password = self.cleaned_data.get('password')
+        if password:
+            try:
+                validate_password(password, self.instance)
+            except forms.ValidationError as error:
+                self.add_error('password', error)
+
     def save(self, commit=True):
         user = super().save(commit=False)
         user.set_password(self.cleaned_data['password'])
@@ -534,10 +593,11 @@ class UserCreateView(AdminRequiredMixin, CreateView):
     success_url = reverse_lazy('identity:user_list')
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.USER,
-                  f'Yeni kullanıcı oluşturuldu: {self.object.username}',
-                  target=self.object)
+        with transaction.atomic():
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.USER,
+                      f'Yeni kullanıcı oluşturuldu: {self.object.username}',
+                      target=self.object)
         messages.success(self.request, f'"{self.object.username}" kullanıcısı başarıyla oluşturuldu.')
         return response
 
@@ -558,10 +618,25 @@ class UserUpdateView(AdminRequiredMixin, UpdateView):
         return reverse_lazy('identity:user_detail', kwargs={'pk': self.object.pk})
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        audit_log(self.request, AuditCategory.USER,
-                  f'Kullanıcı güncellendi: {self.object.username}',
-                  target=self.object)
+        with transaction.atomic():
+            active_admin_pks = _active_admin_pks_for_update()
+            locked_user = User.objects.select_for_update(of=('self',)).get(pk=self.object.pk)
+            was_active_admin = locked_user.pk in active_admin_pks
+            will_be_active_admin = (
+                form.cleaned_data['is_active']
+                and (form.cleaned_data['role'] == Role.ADMIN or locked_user.is_superuser)
+            )
+            if was_active_admin and not will_be_active_admin and len(active_admin_pks) <= 1:
+                if not form.cleaned_data['is_active']:
+                    form.add_error('is_active', 'Sistemdeki son aktif admin hesabı deaktif edilemez.')
+                if form.cleaned_data['role'] != Role.ADMIN and not locked_user.is_superuser:
+                    form.add_error('role', 'Sistemdeki son aktif adminin rolü değiştirilemez.')
+                return self.form_invalid(form)
+
+            response = super().form_valid(form)
+            audit_log(self.request, AuditCategory.USER,
+                      f'Kullanıcı güncellendi: {self.object.username}',
+                      target=self.object)
         messages.success(self.request, f'"{self.object.username}" kullanıcısı başarıyla güncellendi.')
         return response
 
@@ -572,16 +647,22 @@ def user_delete_view(request, pk):
     if request.user.role != Role.ADMIN:
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
 
-    user = get_object_or_404(User, pk=pk)
+    with transaction.atomic():
+        active_admin_pks = _active_admin_pks_for_update()
+        user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=pk)
 
-    if user == request.user:
-        messages.warning(request, 'Kendi hesabınızı silemezsiniz.')
-        return redirect('identity:user_detail', pk=pk)
+        if user == request.user:
+            messages.warning(request, 'Kendi hesabınızı silemezsiniz.')
+            return redirect('identity:user_detail', pk=pk)
 
-    username = user.username
-    user.delete()
-    audit_log(request, AuditCategory.USER, f'Kullanıcı kalıcı silindi: {username}',
-              target=username)
+        if user.pk in active_admin_pks and len(active_admin_pks) <= 1:
+            messages.error(request, 'Sistemdeki son aktif admin hesabı silinemez.')
+            return redirect('identity:user_detail', pk=pk)
+
+        username = user.username
+        user.delete()
+        audit_log(request, AuditCategory.USER, f'Kullanıcı kalıcı silindi: {username}',
+                  target=username)
 
     messages.success(request, f'"{username}" kullanıcısı kalıcı olarak silindi.')
     return redirect('identity:user_list')
@@ -592,23 +673,29 @@ def user_delete_view(request, pk):
 def user_deactivate_view(request, pk):
     if request.user.role != Role.ADMIN:
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
-    user = get_object_or_404(User, pk=pk)
-    if user == request.user:
-        messages.warning(request, 'Kendi hesabınızı deaktif edemezsiniz.')
-        return redirect('identity:user_detail', pk=pk)
 
-    if user.is_active:
-        user.is_active = False
-        user.save(update_fields=['is_active'])
-        audit_log(request, AuditCategory.USER,
-                  f'Kullanıcı deaktif edildi: {user.username}', target=user)
-        messages.success(request, f'"{user.username}" hesabı deaktif edildi.')
-    else:
-        user.is_active = True
-        user.save(update_fields=['is_active'])
-        audit_log(request, AuditCategory.USER,
-                  f'Kullanıcı yeniden aktif edildi: {user.username}', target=user)
-        messages.success(request, f'"{user.username}" hesabı yeniden aktif edildi.')
+    with transaction.atomic():
+        active_admin_pks = _active_admin_pks_for_update()
+        user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=pk)
+        if user == request.user:
+            messages.warning(request, 'Kendi hesabınızı deaktif edemezsiniz.')
+            return redirect('identity:user_detail', pk=pk)
+
+        if user.is_active:
+            if user.pk in active_admin_pks and len(active_admin_pks) <= 1:
+                messages.error(request, 'Sistemdeki son aktif admin hesabı deaktif edilemez.')
+                return redirect('identity:user_detail', pk=pk)
+            user.is_active = False
+            user.save(update_fields=['is_active'])
+            audit_log(request, AuditCategory.USER,
+                      f'Kullanıcı deaktif edildi: {user.username}', target=user)
+            messages.success(request, f'"{user.username}" hesabı deaktif edildi.')
+        else:
+            user.is_active = True
+            user.save(update_fields=['is_active'])
+            audit_log(request, AuditCategory.USER,
+                      f'Kullanıcı yeniden aktif edildi: {user.username}', target=user)
+            messages.success(request, f'"{user.username}" hesabı yeniden aktif edildi.')
     return redirect('identity:user_detail', pk=pk)
 
 
@@ -619,20 +706,53 @@ def user_bulk_action_view(request):
     if request.user.role != Role.ADMIN:
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
     action = request.POST.get('action', '')
-    user_ids = request.POST.getlist('user_ids')
-    if not user_ids:
+    raw_user_ids = request.POST.getlist('user_ids')
+    if not raw_user_ids:
         messages.warning(request, 'Lütfen en az bir kullanıcı seçin.')
         return redirect('identity:user_list')
+
+    user_ids = []
+    for raw_id in raw_user_ids:
+        parsed = _parse_pk(raw_id)
+        if parsed is None:
+            messages.error(request, 'Geçersiz kullanıcı seçimi.')
+            return redirect('identity:user_list')
+        user_ids.append(parsed)
 
     qs = User.objects.filter(pk__in=user_ids).exclude(pk=request.user.pk)
 
     if action == 'approve':
-        count = qs.filter(is_active=False).update(is_active=True)
-        audit_log(request, AuditCategory.USER, f'Toplu onay: {count} kullanıcı aktif edildi')
-        messages.success(request, f'{count} kullanıcı onaylandı ve aktif edildi.')
+        with transaction.atomic():
+            inactive_qs = qs.filter(is_active=False)
+            skipped_count = inactive_qs.filter(last_login__isnull=False).count()
+            count = inactive_qs.filter(last_login__isnull=True).update(is_active=True)
+            if count:
+                audit_log(request, AuditCategory.USER, f'Toplu onay: {count} kullanıcı aktif edildi')
+        if count:
+            messages.success(request, f'{count} kullanıcı onaylandı ve aktif edildi.')
+        if skipped_count:
+            messages.warning(
+                request,
+                f'Daha önce giriş yapmış {skipped_count} deaktif hesap atlandı; '
+                'detay sayfalarından yeniden aktif edebilirsiniz.',
+            )
+        if not count and not skipped_count:
+            messages.info(request, 'Onaylanacak pasif kullanıcı bulunamadı.')
     elif action == 'deactivate':
-        count = qs.filter(is_active=True).update(is_active=False)
-        audit_log(request, AuditCategory.USER, f'Toplu deaktif: {count} kullanıcı pasifleştirildi')
+        with transaction.atomic():
+            active_admin_pks = _active_admin_pks_for_update()
+            target_pks = set(
+                qs.select_for_update(of=('self',))
+                .filter(is_active=True)
+                .order_by('pk')
+                .values_list('pk', flat=True)
+            )
+            if active_admin_pks and not (active_admin_pks - target_pks):
+                messages.error(request, 'Sistemdeki son aktif admin hesabı deaktif edilemez.')
+                return redirect('identity:user_list')
+            count = User.objects.filter(pk__in=target_pks).update(is_active=False)
+            if count:
+                audit_log(request, AuditCategory.USER, f'Toplu deaktif: {count} kullanıcı pasifleştirildi')
         messages.success(request, f'{count} kullanıcı deaktif edildi.')
     else:
         messages.error(request, 'Geçersiz işlem.')
@@ -647,11 +767,12 @@ def user_approve_view(request, pk):
     if request.user.role != Role.ADMIN:
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
 
-    user = get_object_or_404(User, pk=pk)
-    user.is_active = True
-    user.save(update_fields=['is_active'])
-    audit_log(request, AuditCategory.USER,
-              f'Kullanıcı onaylandı: {user.username}', target=user)
+    with transaction.atomic():
+        user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=pk)
+        user.is_active = True
+        user.save(update_fields=['is_active'])
+        audit_log(request, AuditCategory.USER,
+                  f'Kullanıcı onaylandı: {user.username}', target=user)
 
     messages.success(request, f'"{user.username}" kullanıcısı onaylandı ve aktif edildi.')
     return redirect('identity:user_list')

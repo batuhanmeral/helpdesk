@@ -20,6 +20,12 @@ CSRF_TRUSTED_ORIGINS = [
     if origin.strip()
 ]
 
+TRUSTED_PROXIES = {
+    proxy.strip()
+    for proxy in os.environ.get('TRUSTED_PROXIES', '').split(',')
+    if proxy.strip()
+}
+
 
 INSTALLED_APPS = [
     'django.contrib.auth',

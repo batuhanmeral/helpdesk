@@ -143,10 +143,13 @@
                                 <input type="checkbox"
                                        name="is_active"
                                        id="id_is_active"
-                                       class="form-check-input"
+                                       class="form-check-input {% if form.is_active.errors %}is-invalid{% endif %}"
                                        {% if form.is_active.value %}checked{% endif %}>
                                 <label for="id_is_active" class="form-check-label">{% trans "Aktif Kullanıcı" %}</label>
                             </div>
+                            {% if form.is_active.errors %}
+                                <div class="invalid-feedback d-block">{{ form.is_active.errors.0 }}</div>
+                            {% endif %}
                         </div>
                     {% endif %}
 

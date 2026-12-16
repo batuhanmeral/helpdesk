@@ -78,7 +78,9 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             ))
 
             from identity.models import User
-            context['pending_users_count'] = User.objects.filter(is_active=False).count()
+            context['pending_users_count'] = User.objects.filter(
+                is_active=False, last_login__isnull=True,
+            ).count()
 
             from departments.models import Department
             context['dept_summary'] = Department.objects.annotate(

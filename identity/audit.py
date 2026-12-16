@@ -1,3 +1,7 @@
+import ipaddress
+
+from django.conf import settings
+
 from .models import AuditLog
 
 
@@ -7,10 +11,16 @@ AuditCategory = AuditLog.Category
 def _client_ip(request):
     if not request:
         return None
-    xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
-    if xff:
-        return xff.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR') or None
+    remote = (request.META.get('REMOTE_ADDR') or '').strip()
+    candidate = remote
+    if remote and remote in getattr(settings, 'TRUSTED_PROXIES', ()):
+        xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
+        if xff:
+            candidate = xff.split(',')[-1].strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
 
 
 def audit_log(request, category, action, target=None, actor=None,

@@ -18,8 +18,9 @@ Oluşturulanlar (defaults):
 import random
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
@@ -297,6 +298,11 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **opts):
+        if not settings.DEBUG:
+            raise CommandError(
+                'seed_demo yalnızca DEBUG=True iken çalıştırılabilir '
+                '(varsayılan şifrelerle demo hesapları oluşturur).'
+            )
         random.seed(42)
 
         if opts['reset']:

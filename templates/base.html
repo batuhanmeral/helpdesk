@@ -168,9 +168,12 @@
 
                             <!-- Çıkış -->
                             <li>
-                                <a class="dropdown-item text-danger-item" href="{% url 'identity:logout' %}">
-                                    <i class="bi bi-box-arrow-right me-2"></i>{% trans "Çıkış" %}
-                                </a>
+                                <form method="post" action="{% url 'identity:logout' %}">
+                                    {% csrf_token %}
+                                    <button type="submit" class="dropdown-item text-danger-item">
+                                        <i class="bi bi-box-arrow-right me-2"></i>{% trans "Çıkış" %}
+                                    </button>
+                                </form>
                             </li>
                         </ul>
                     </li>
