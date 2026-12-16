@@ -82,7 +82,7 @@
                                             {{ att.uploaded_at|date:"d.m.Y H:i" }}
                                         </small>
                                     </div>
-                                    {% if att.uploaded_by == user or ticket.sender == user and not ticket.assigned_to or user.role == 'ADMIN' or user.role == 'MANAGER' and user.department == ticket.department %}
+                                    {% if att.uploaded_by == user or ticket.sender == user and not ticket.assigned_to or user.role == 'ADMIN' or user.role == 'MANAGER' and same_department %}
                                         <form method="post" action="{% url 'tickets:ticket_attachment_delete' att.pk %}"
                                               onsubmit="return confirm('{% trans 'Bu eki silmek istediğinize emin misiniz?' %}');">
                                             {% csrf_token %}
@@ -237,7 +237,7 @@
 
         <!-- Üstlen butonu (AGENT/MANAGER için, sadece OPEN) -->
         {% if ticket.status == 'OPEN' and user.role == 'AGENT' or ticket.status == 'OPEN' and user.role == 'MANAGER' %}
-            {% if user.department == ticket.department %}
+            {% if same_department %}
                 <div class="card border-0 shadow-sm mb-4">
                     <div class="card-body">
                         <p class="text-muted mb-3">{% trans "Bu bilet henüz üstlenilmemiş. Üzerinize almak ister misiniz?" %}</p>
@@ -779,7 +779,7 @@
 
         <!-- Transfer butonu — yalnızca aktif çalışma durumlarında (kilitli/onay bekleyen değil) -->
         {% if ticket.status == 'OPEN' or ticket.status == 'IN_PROGRESS' %}
-            {% if user.role == 'AGENT' or user.role == 'MANAGER' or user.role == 'ADMIN' %}
+            {% if user.role == 'ADMIN' or same_department and user.role == 'AGENT' or same_department and user.role == 'MANAGER' %}
                 <a href="{% url 'tickets:ticket_transfer' ticket.pk %}" class="btn btn-outline-dark w-100 mt-3">
                     <i class="bi bi-send me-1"></i>{% trans "Transfer Et" %}
                 </a>
@@ -787,7 +787,7 @@
         {% endif %}
 
         <!-- Sil butonu (talep sahibi + OPEN, dept manager, veya ADMIN) -->
-        {% if ticket.status == 'OPEN' and ticket.sender == user or user.role == 'ADMIN' or user.role == 'MANAGER' and user.department == ticket.department %}
+        {% if ticket.status == 'OPEN' and ticket.sender == user or user.role == 'ADMIN' or user.role == 'MANAGER' and same_department %}
             <form method="post" action="{% url 'tickets:ticket_delete' ticket.pk %}"
                   onsubmit="return confirm('{% trans 'Bu bileti silmek istediğinize emin misiniz?' %}');"
                   class="mt-3">
@@ -808,7 +808,7 @@
                     <i class="bi bi-arrow-counterclockwise me-1"></i>{% trans "Yeniden Aç (Admin)" %}
                 </button>
             </form>
-        {% elif user.role == 'MANAGER' and ticket.status == 'ESCALATED' and ticket.department_id == user.department_id %}
+        {% elif user.role == 'MANAGER' and ticket.status == 'ESCALATED' and same_department %}
             <form method="post" action="{% url 'tickets:ticket_reopen' ticket.pk %}"
                   onsubmit="return confirm('{% trans 'Bu eskalasyonu geri alıp bileti yeniden açmak istediğinize emin misiniz? Sayaçlar sıfırlanacak.' %}');"
                   class="mt-3">

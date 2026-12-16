@@ -2,6 +2,8 @@ from datetime import time, timedelta
 
 from django.conf import settings
 from django.db import models, transaction
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -638,6 +640,7 @@ class TicketComment(models.Model):
 
     attachment = models.FileField(
         upload_to='comment_attachments/%Y/%m/',
+        validators=[validate_file_extension, validate_file_size, validate_file_content],
         blank=True,
         null=True,
         verbose_name='Dosya Eki',
@@ -660,6 +663,15 @@ class TicketComment(models.Model):
         author_name = self.author.username if self.author else 'Anonim'
         prefix = '[DAHİLİ] ' if self.is_internal else ''
         return f"#{self.ticket_id} — {prefix}{author_name}: {self.content[:50]}"
+
+
+@receiver(post_delete, sender=TicketAttachment)
+@receiver(post_delete, sender=TicketComment)
+def _delete_attachment_file(sender, instance, using, **kwargs):
+    file = instance.file if sender is TicketAttachment else instance.attachment
+    if file:
+        storage, name = file.storage, file.name
+        transaction.on_commit(lambda: storage.delete(name), using=using)
 
 
 class CannedResponseQuerySet(models.QuerySet):

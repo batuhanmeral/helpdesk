@@ -3,6 +3,7 @@ from datetime import date as _date, timedelta
 from django import forms
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -21,6 +22,20 @@ from .models import (
 from notifications.models import Notification
 from identity.models import Role, User as UserModel
 from identity.audit import audit_log, AuditCategory
+
+
+def _valid_id(value):
+    return bool(value) and len(value) <= 19 and value.isdecimal() and 0 < int(value) < 2**63
+
+
+def _filter_dates(qs, params):
+    for key, lookup in (('date_from', 'created_at__date__gte'), ('date_to', 'created_at__date__lte')):
+        if value := params.get(key):
+            try:
+                qs = qs.filter(**{lookup: _date.fromisoformat(value)})
+            except ValueError:
+                pass
+    return qs
 
 
 # Geçmiş (sistem genelinde tüm aksiyonlar — AuditLog) — Sadece ADMIN.
@@ -45,7 +60,7 @@ class AuditLogListView(LoginRequiredMixin, ListView):
         )
 
         actor_id = self.request.GET.get('actor')
-        if actor_id and actor_id.isdigit():
+        if _valid_id(actor_id):
             qs = qs.filter(actor_id=int(actor_id))
 
         category = self.request.GET.get('category')
@@ -53,15 +68,10 @@ class AuditLogListView(LoginRequiredMixin, ListView):
             qs = qs.filter(category=category)
 
         department_id = self.request.GET.get('department')
-        if department_id and department_id.isdigit():
+        if _valid_id(department_id):
             qs = qs.filter(department_id=int(department_id))
 
-        date_from = self.request.GET.get('date_from')
-        if date_from:
-            qs = qs.filter(created_at__date__gte=date_from)
-        date_to = self.request.GET.get('date_to')
-        if date_to:
-            qs = qs.filter(created_at__date__lte=date_to)
+        qs = _filter_dates(qs, self.request.GET)
 
         q = self.request.GET.get('q', '').strip()
         if q:
@@ -113,22 +123,31 @@ def log_ticket_action(ticket, actor, action, request=None,
     )
 
 
-# Dahili notları yalnızca biletin sahibi departmanın personeli ve Admin görür.
+def _audit_ticket(request, ticket, action):
+    audit_log(
+        request, AuditCategory.TICKET, f'{ticket.code} "{ticket.subject}" {action}',
+        ticket=ticket, department=ticket.department, target=ticket,
+    )
+
+
+def _same_department(user, ticket):
+    return user.department_id is not None and user.department_id == ticket.department_id
+
+
+def _departmentless_staff(user, ticket):
+    return (
+        user.role in (Role.AGENT, Role.MANAGER) and user.pk != ticket.sender_id
+        and user.department_id is None and ticket.department_id is None
+    )
+
+
 def _can_access_internal_notes(user, ticket):
-    # Admin sistem genelinde her şeyi görür (işlem geçmişi, tüm biletler) —
-    # dahili notlar da bu kuralın dışında değil.
-    if user.role == Role.ADMIN:
-        return True
-    # Talep sahibi kendi biletindeki dahili notu görmez; notun varlık sebebi
-    # tam olarak talep sahibinden bağımsız konuşabilmek. Bir personel kendi
-    # departmanına bilet açtığında o bilette talep sahibi konumundadır.
+    # Requesters cannot read or write internal notes, even as admins.
     if user.pk == ticket.sender_id:
         return False
-    return (
-        user.role in (Role.AGENT, Role.MANAGER)
-        and user.department_id is not None
-        and user.department_id == ticket.department_id
-    )
+    if user.role == Role.ADMIN:
+        return True
+    return user.role in (Role.AGENT, Role.MANAGER) and _same_department(user, ticket)
 
 
 # Dahili not bildirimi — yalnızca notu görebilecek kişilere gider. Ortak
@@ -190,23 +209,23 @@ class TicketListView(LoginRequiredMixin, ListView):
             qs = qs.filter(priority=priority_filter)
 
         department_filter = self.request.GET.get('department')
-        if department_filter and department_filter.isdigit():
+        if _valid_id(department_filter):
             qs = qs.filter(department_id=int(department_filter))
 
         category_filter = self.request.GET.get('category')
-        if category_filter and category_filter.isdigit():
+        if _valid_id(category_filter):
             qs = qs.filter(category_id=int(category_filter))
 
         sender_filter = self.request.GET.get('sender')
-        if sender_filter and sender_filter.isdigit():
+        if _valid_id(sender_filter):
             qs = qs.filter(sender_id=int(sender_filter))
 
         assigned_filter = self.request.GET.get('assigned_to')
-        if assigned_filter and assigned_filter.isdigit():
+        if _valid_id(assigned_filter):
             qs = qs.filter(assigned_to_id=int(assigned_filter))
 
         tag_filter = self.request.GET.get('tag')
-        if tag_filter and tag_filter.isdigit():
+        if _valid_id(tag_filter):
             qs = qs.filter(tags__id=int(tag_filter)).distinct()
 
         if self.request.GET.get('overdue') == '1':
@@ -214,18 +233,7 @@ class TicketListView(LoginRequiredMixin, ListView):
                 status__in=[Status.RESOLVED, Status.CLOSED, Status.ESCALATED]
             ).filter(sla_due_at__lt=timezone.now())
 
-        date_from = self.request.GET.get('date_from')
-        if date_from:
-            try:
-                qs = qs.filter(created_at__date__gte=_date.fromisoformat(date_from))
-            except ValueError:
-                pass
-        date_to = self.request.GET.get('date_to')
-        if date_to:
-            try:
-                qs = qs.filter(created_at__date__lte=_date.fromisoformat(date_to))
-            except ValueError:
-                pass
+        qs = _filter_dates(qs, self.request.GET)
 
         if self.request.GET.get('sla_breach') == '1':
             qs = qs.filter(
@@ -278,7 +286,7 @@ class TicketListView(LoginRequiredMixin, ListView):
         context['current_awaiting_response'] = self.request.GET.get('awaiting_response', '')
         context['tags'] = Tag.objects.all().order_by('name')
         context['current_sort'] = self.request.GET.get('sort', '-created_at')
-        context['can_bulk_action'] = user.role in (Role.MANAGER, Role.ADMIN)
+        context['can_bulk_action'] = user.role == Role.ADMIN or (user.role == Role.MANAGER and bool(user.department_id))
         context['priority_choices'] = Priority.choices
 
         if user.role == Role.ADMIN:
@@ -351,7 +359,11 @@ class TicketCreateView(LoginRequiredMixin, CreateView):
             initial['department'] = user.department_id
         return initial
 
+    @transaction.atomic
     def form_valid(self, form):
+        if not _validate_ticket_attachments(self.request):
+            return self.form_invalid(form)
+
         if not _user_can_create_ticket(self.request.user):
             messages.error(
                 self.request,
@@ -373,7 +385,7 @@ class TicketCreateView(LoginRequiredMixin, CreateView):
         _save_ticket_attachments(self.request, self.object)
 
         log_ticket_action(self.object, self.request.user, 'Bilet oluşturuldu.',
-                          action_type=TicketActionType.CREATED)
+                          request=self.request, action_type=TicketActionType.CREATED)
 
         assignee = self.object.auto_assign()
         if assignee:
@@ -406,6 +418,21 @@ class TicketCreateView(LoginRequiredMixin, CreateView):
             f'Talebiniz başarıyla oluşturuldu. ({self.object.code})',
         )
         return response
+
+
+def _validate_ticket_attachments(request):
+    files = request.FILES.getlist('attachments')
+    if len(files) > 5:
+        messages.error(request, 'En fazla 5 dosya yükleyebilirsiniz.')
+        return False
+    field = TicketAttachment._meta.get_field('file')
+    try:
+        for file in files:
+            field.run_validators(file)
+    except ValidationError as error:
+        messages.error(request, ' '.join(error.messages))
+        return False
+    return True
 
 
 # Çoklu dosya ekini request.FILES'tan alıp TicketAttachment olarak kaydet
@@ -484,7 +511,7 @@ class TicketDetailView(LoginRequiredMixin, DetailView):
 
         if user.role == Role.ADMIN:
             return qs
-        elif user.role in (Role.AGENT, Role.MANAGER):
+        elif user.role in (Role.AGENT, Role.MANAGER) and user.department_id:
             return qs.filter(
                 Q(department=user.department) | Q(sender=user)
             )
@@ -537,6 +564,7 @@ class TicketDetailView(LoginRequiredMixin, DetailView):
                 .order_by('first_name', 'last_name', 'username')
             )
 
+        context['same_department'] = _same_department(user, ticket)
         context['is_sender'] = (ticket.sender_id == user.pk)
         context['is_assignee'] = (ticket.assigned_to_id == user.pk)
         context['can_resolve'] = (
@@ -558,6 +586,7 @@ class TicketDetailView(LoginRequiredMixin, DetailView):
 # Talep üstlenme - Personel bileti üzerine alır (OPEN -> IN_PROGRESS)
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_take_view(request, pk):
     user = request.user
 
@@ -566,7 +595,7 @@ def ticket_take_view(request, pk):
 
     ticket = get_object_or_404(Ticket, pk=pk)
 
-    if ticket.department != user.department:
+    if not _same_department(user, ticket):
         return HttpResponseForbidden('Bu bilet sizin departmanınıza ait değildir.')
 
     if ticket.status != Status.OPEN:
@@ -575,7 +604,7 @@ def ticket_take_view(request, pk):
 
     ticket.take_into_process(personnel=user)
     log_ticket_action(ticket, user, f'{user.get_full_name() or user.username} bileti üstlendi.',
-                      action_type=TicketActionType.TAKEN)
+                      request=request, action_type=TicketActionType.TAKEN)
 
     if ticket.sender:
         Notification.objects.create(
@@ -595,6 +624,7 @@ def ticket_take_view(request, pk):
 # Manuel atama — Admin tüm departmanlara, Manager kendi departmanına AGENT atayabilir.
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_assign_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -602,7 +632,7 @@ def ticket_assign_view(request, pk):
     is_admin = (user.role == Role.ADMIN)
     is_dept_manager = (
         user.role == Role.MANAGER
-        and ticket.department_id == user.department_id
+        and _same_department(user, ticket)
     )
     if not (is_admin or is_dept_manager):
         return HttpResponseForbidden('Bu bilete atama yapma yetkiniz yok.')
@@ -619,16 +649,15 @@ def ticket_assign_view(request, pk):
 
     if not personnel_id:
         old_assignee = ticket.assigned_to
-        with transaction.atomic():
-            ticket.assigned_to = None
-            ticket.status = Status.OPEN
-            ticket.save(update_fields=['assigned_to', 'status', 'updated_at'])
-            log_ticket_action(
-                ticket, user,
-                'Atama kaldırıldı'
-                + (f' ({old_assignee.get_full_name() or old_assignee.username})' if old_assignee else ''),
-                action_type=TicketActionType.UNASSIGNED,
-            )
+        ticket.assigned_to = None
+        ticket.status = Status.OPEN
+        ticket.save(update_fields=['assigned_to', 'status', 'updated_at'])
+        log_ticket_action(
+            ticket, user,
+            'Atama kaldırıldı'
+            + (f' ({old_assignee.get_full_name() or old_assignee.username})' if old_assignee else ''),
+            request=request, action_type=TicketActionType.UNASSIGNED,
+        )
         if old_assignee and old_assignee != user:
             Notification.objects.create(
                 recipient=old_assignee, ticket=ticket,
@@ -655,15 +684,14 @@ def ticket_assign_view(request, pk):
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
     old_assignee = ticket.assigned_to
-    with transaction.atomic():
-        ticket.assigned_to = target
-        ticket.status = Status.IN_PROGRESS
-        ticket.save(update_fields=['assigned_to', 'status', 'updated_at'])
-        log_ticket_action(
-            ticket, user,
-            f'Bilet {target.get_full_name() or target.username} personeline atandı.',
-            action_type=TicketActionType.ASSIGNED,
-        )
+    ticket.assigned_to = target
+    ticket.status = Status.IN_PROGRESS
+    ticket.save(update_fields=['assigned_to', 'status', 'updated_at'])
+    log_ticket_action(
+        ticket, user,
+        f'Bilet {target.get_full_name() or target.username} personeline atandı.',
+        request=request, action_type=TicketActionType.ASSIGNED,
+    )
 
     Notification.objects.create(
         recipient=target, ticket=ticket,
@@ -696,11 +724,12 @@ def ticket_assign_view(request, pk):
 # Çözüldü işaretleme — atanan personel veya Admin (IN_PROGRESS -> RESOLVED, onay bekler).
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_resolve_view(request, pk):
     user = request.user
     ticket = get_object_or_404(Ticket, pk=pk)
 
-    is_assigned = (ticket.assigned_to == user)
+    is_assigned = ticket.assigned_to == user and not _departmentless_staff(user, ticket)
     is_admin = (user.role == Role.ADMIN)
 
     if not (is_assigned or is_admin):
@@ -721,7 +750,7 @@ def ticket_resolve_view(request, pk):
     log_ticket_action(
         ticket, user,
         f'Bilet çözüldü olarak işaretlendi. Çözüm: {resolution_note[:100]}',
-        action_type=TicketActionType.RESOLVED,
+        request=request, action_type=TicketActionType.RESOLVED,
     )
 
     if ticket.sender:
@@ -740,6 +769,7 @@ def ticket_resolve_view(request, pk):
 
 # Bilet transfer -- Başka departmana aktarma (AGENT/MANAGER/ADMIN)
 @login_required
+@transaction.atomic
 def ticket_transfer_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -748,7 +778,7 @@ def ticket_transfer_view(request, pk):
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
 
     if user.role in (Role.AGENT, Role.MANAGER):
-        if ticket.department != user.department:
+        if not _same_department(user, ticket):
             return HttpResponseForbidden('Bu bilet sizin departmanınıza ait değildir.')
 
     if ticket.status in (Status.RESOLVED, Status.CLOSED, Status.ESCALATED):
@@ -767,6 +797,10 @@ def ticket_transfer_view(request, pk):
     new_dept_id = request.POST.get('department')
     new_cat_id = request.POST.get('category') or None
 
+    if not _valid_id(new_dept_id) or (new_cat_id and not _valid_id(new_cat_id)):
+        messages.error(request, 'Geçersiz departman veya kategori.')
+        return redirect('tickets:ticket_transfer', pk=ticket.pk)
+
     new_department = get_object_or_404(Department, pk=new_dept_id)
     new_category = None
     if new_cat_id:
@@ -778,7 +812,7 @@ def ticket_transfer_view(request, pk):
     log_ticket_action(
         ticket, user,
         f'Bilet {old_department.name if old_department else "?"} -> {new_department.name} departmanına transfer edildi.',
-        action_type=TicketActionType.TRANSFERRED,
+        request=request, action_type=TicketActionType.TRANSFERRED,
     )
 
     if ticket.sender:
@@ -845,7 +879,11 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
     def get_success_url(self):
         return reverse_lazy('tickets:ticket_detail', kwargs={'pk': self.object.pk})
 
+    @transaction.atomic
     def form_valid(self, form):
+        if not _validate_ticket_attachments(self.request):
+            return self.form_invalid(form)
+
         category = form.cleaned_data.get('category')
         department = form.cleaned_data.get('department')
         if category and department and category.department_id != department.pk:
@@ -855,7 +893,7 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
         response = super().form_valid(form)
         _save_ticket_attachments(self.request, self.object)
         log_ticket_action(self.object, self.request.user, 'Bilet güncellendi.',
-                          action_type=TicketActionType.UPDATED)
+                          request=self.request, action_type=TicketActionType.UPDATED)
         messages.success(self.request, f'{self.object.code} başarıyla güncellendi.')
         return response
 
@@ -864,6 +902,7 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
 # Dahili not gönderimi ek yetki ister; ilk personel yanıtı FRT'yi damgalar.
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_add_comment_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -871,13 +910,13 @@ def ticket_add_comment_view(request, pk):
     if user.role == Role.ADMIN:
         pass
     elif user.role in (Role.AGENT, Role.MANAGER):
-        if ticket.department != user.department and ticket.sender != user:
+        if not _same_department(user, ticket) and ticket.sender != user:
             return HttpResponseForbidden('Bu bilete yorum yapamazsınız.')
     elif ticket.sender != user:
         return HttpResponseForbidden('Bu bilete yorum yapamazsınız.')
 
     content = request.POST.get('content', '').strip()
-    attachment = request.FILES.get('comment_attachment')
+    attachments = request.FILES.getlist('comment_attachment')
     is_internal = request.POST.get('is_internal') == '1'
 
     # Yetkisiz bir dahili not talebini sessizce genel yoruma düşürmek, gizli
@@ -885,6 +924,11 @@ def ticket_add_comment_view(request, pk):
     if is_internal and not _can_access_internal_notes(user, ticket):
         return HttpResponseForbidden('Dahili not ekleme yetkiniz bulunmamaktadır.')
 
+    if len(attachments) > 1:
+        messages.error(request, 'Yoruma yalnızca tek dosya ekleyebilirsiniz.')
+        return redirect('tickets:ticket_detail', pk=ticket.pk)
+
+    attachment = attachments[0] if attachments else None
     if not content and not attachment:
         messages.warning(request, 'Mesaj veya dosya eklerinden en az birini gönderin.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
@@ -893,14 +937,20 @@ def ticket_add_comment_view(request, pk):
         messages.warning(request, 'Yorum en fazla 2000 karakter olabilir.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
-    TicketComment.objects.create(
+    comment = TicketComment(
         ticket=ticket, author=user, content=content,
         attachment=attachment, is_internal=is_internal,
     )
+    try:
+        comment.full_clean(exclude=['ticket', 'author'])
+    except ValidationError as error:
+        messages.error(request, ' '.join(error.messages))
+        return redirect('tickets:ticket_detail', pk=ticket.pk)
+    comment.save()
 
     # Hazır yanıt kullanımını say — hangi şablonların işe yaradığını gösterir.
     canned_id = request.POST.get('canned_response')
-    if canned_id and canned_id.isdigit():
+    if _valid_id(canned_id):
         CannedResponse.objects.visible_to(user).filter(pk=int(canned_id)).update(
             usage_count=F('usage_count') + 1,
         )
@@ -938,6 +988,7 @@ def ticket_add_comment_view(request, pk):
 # Çözüm onayı — Talep sahibi RESOLVED biletini onaylar (-> CLOSED).
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_confirm_resolution_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -949,12 +1000,11 @@ def ticket_confirm_resolution_view(request, pk):
         messages.warning(request, 'Bu işlem sadece "Çözüldü" durumundaki biletler için geçerlidir.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
-    with transaction.atomic():
-        ticket.confirm_resolution()
-        log_ticket_action(
-            ticket, user, 'Talep sahibi sorununun çözüldüğünü onayladı; bilet kapatıldı.',
-            action_type=TicketActionType.RESOLUTION_CONFIRMED,
-        )
+    ticket.confirm_resolution()
+    log_ticket_action(
+        ticket, user, 'Talep sahibi sorununun çözüldüğünü onayladı; bilet kapatıldı.',
+        request=request, action_type=TicketActionType.RESOLUTION_CONFIRMED,
+    )
 
     _notify_department_team(
         ticket,
@@ -969,6 +1019,7 @@ def ticket_confirm_resolution_view(request, pk):
 # Çözüm reddi (gerekçe zorunlu) — MAX_REOPENS altında IN_PROGRESS'e döner, aşılınca ESCALATED.
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_reject_resolution_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -987,20 +1038,19 @@ def ticket_reject_resolution_view(request, pk):
     if len(reason) > 1000:
         reason = reason[:1000]
 
-    with transaction.atomic():
-        reopened = ticket.reject_resolution(reason)
-        if reopened:
-            log_ticket_action(
-                ticket, user,
-                f'Talep sahibi çözümü reddetti (#{ticket.reopen_count}/{2}). Gerekçe: {reason[:120]}',
-                action_type=TicketActionType.RESOLUTION_REJECTED,
-            )
-        else:
-            log_ticket_action(
-                ticket, user,
-                f'Çözüm 3. kez reddedildi; bilet eskalasyona alındı. Gerekçe: {reason[:120]}',
-                action_type=TicketActionType.ESCALATED,
-            )
+    reopened = ticket.reject_resolution(reason)
+    if reopened:
+        log_ticket_action(
+            ticket, user,
+            f'Talep sahibi çözümü reddetti (#{ticket.reopen_count}/{2}). Gerekçe: {reason[:120]}',
+            request=request, action_type=TicketActionType.RESOLUTION_REJECTED,
+        )
+    else:
+        log_ticket_action(
+            ticket, user,
+            f'Çözüm 3. kez reddedildi; bilet eskalasyona alındı. Gerekçe: {reason[:120]}',
+            request=request, action_type=TicketActionType.ESCALATED,
+        )
 
     if reopened:
         msg = (
@@ -1032,6 +1082,7 @@ def ticket_reject_resolution_view(request, pk):
 # CSAT — Bilet CLOSED'a geçtikten sonra talep sahibi 1-5 arası puan verir
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_rate_csat_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -1048,7 +1099,7 @@ def ticket_rate_csat_view(request, pk):
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
     raw = request.POST.get('rating', '').strip()
-    if not raw.isdigit():
+    if not raw.isdecimal() or len(raw) > 19:
         messages.error(request, 'Geçersiz puan.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
     rating = int(raw)
@@ -1059,7 +1110,7 @@ def ticket_rate_csat_view(request, pk):
     ticket.set_csat(rating)
     log_ticket_action(
         ticket, user, f'Memnuniyet puanı verildi: {rating}/5',
-        action_type=TicketActionType.CSAT_RATED,
+        request=request, action_type=TicketActionType.CSAT_RATED,
     )
 
     messages.success(request, f'Puanınız ({rating}/5) için teşekkür ederiz.')
@@ -1069,13 +1120,14 @@ def ticket_rate_csat_view(request, pk):
 # Bilet yeniden açma (kilit override): Admin her kilitli, Manager kendi dept. ESCALATED'ı.
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_reopen_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
 
     is_admin = user.role == Role.ADMIN
     is_dept_manager = (
-        user.role == Role.MANAGER and ticket.department_id == user.department_id
+        user.role == Role.MANAGER and _same_department(user, ticket)
     )
     if not (is_admin or is_dept_manager):
         return HttpResponseForbidden('Bu bileti yeniden açma yetkiniz bulunmamaktadır.')
@@ -1090,7 +1142,7 @@ def ticket_reopen_view(request, pk):
 
     ticket.reopen()
     log_ticket_action(ticket, user, 'Bilet yeniden açıldı.',
-                      action_type=TicketActionType.REOPENED)
+                      request=request, action_type=TicketActionType.REOPENED)
 
     _notify_department_team(
         ticket,
@@ -1105,6 +1157,7 @@ def ticket_reopen_view(request, pk):
 # Toplu bilet işlemi — Admin / Manager (kapsamlarına göre)
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_bulk_action_view(request):
     user = request.user
     if user.role not in (Role.MANAGER, Role.ADMIN):
@@ -1116,28 +1169,33 @@ def ticket_bulk_action_view(request):
         messages.warning(request, 'Lütfen en az bir bilet seçin.')
         return redirect('tickets:ticket_list')
 
-    qs = Ticket.objects.filter(pk__in=ticket_ids)
+    if not all(_valid_id(value) for value in ticket_ids):
+        messages.error(request, 'Geçersiz bilet seçimi.')
+        return redirect('tickets:ticket_list')
+
+    qs = Ticket.objects.select_for_update(of=('self',)).select_related('department').filter(pk__in=ticket_ids)
     if user.role == Role.MANAGER:
+        if not user.department_id:
+            return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
         qs = qs.filter(department=user.department)
 
     if action == 'resolve':
         from django.utils import timezone
         target = qs.filter(status=Status.IN_PROGRESS)
-        ids = list(target.values_list('pk', flat=True))
-        count = target.update(
+        affected = list(target.select_related('sender'))
+        count = target.filter(pk__in=[t.pk for t in affected]).update(
             status=Status.RESOLVED,
             resolved_at=timezone.now(),
             resolution_note='Toplu işlem ile çözüldü olarak işaretlendi.',
             resolution_confirmed=None,
             closed_at=None,
         )
-        for tid in ids:
-            TicketHistory.objects.create(
-                ticket_id=tid, actor=user,
-                action='Bilet çözüldü olarak işaretlendi (toplu işlem).',
-                action_type=TicketActionType.RESOLVED,
+        for t in affected:
+            t.status = Status.RESOLVED
+            log_ticket_action(
+                t, user, 'Bilet çözüldü olarak işaretlendi (toplu işlem).',
+                request=request, action_type=TicketActionType.RESOLVED,
             )
-        for t in Ticket.objects.filter(pk__in=ids).select_related('sender'):
             if t.sender:
                 Notification.objects.create(
                     recipient=t.sender, ticket=t,
@@ -1153,22 +1211,26 @@ def ticket_bulk_action_view(request):
             target = qs.filter(status__in=[Status.CLOSED, Status.ESCALATED])
         else:
             target = qs.filter(status=Status.ESCALATED)
-        ids = list(target.values_list('pk', flat=True))
-        count = target.update(
+        affected = list(target)
+        count = target.filter(pk__in=[t.pk for t in affected]).update(
             status=Status.OPEN, assigned_to=None, closed_at=None,
             resolved_at=None, resolution_confirmed=None,
             reopen_count=0, rejection_reason='', escalated_at=None,
         )
-        for tid in ids:
-            TicketHistory.objects.create(
-                ticket_id=tid, actor=user, action='Bilet yeniden açıldı (toplu işlem).',
-                action_type=TicketActionType.REOPENED,
+        for t in affected:
+            t.status = Status.OPEN
+            log_ticket_action(
+                t, user, 'Bilet yeniden açıldı (toplu işlem).',
+                request=request, action_type=TicketActionType.REOPENED,
             )
         messages.success(request, f'{count} bilet yeniden açıldı.')
 
     elif action == 'delete':
-        count = qs.count()
-        qs.delete()
+        affected = list(qs)
+        count = len(affected)
+        for t in affected:
+            _audit_ticket(request, t, 'bileti silindi (toplu işlem).')
+        qs.filter(pk__in=[t.pk for t in affected]).delete()
         messages.success(request, f'{count} bilet silindi.')
 
     elif action.startswith('priority:'):
@@ -1178,13 +1240,15 @@ def ticket_bulk_action_view(request):
             return redirect('tickets:ticket_list')
         from .models import SLA_HOURS, add_business_hours
         affected = list(qs)
-        count = qs.update(priority=new_priority)
         for t in affected:
+            t.priority = new_priority
             if t.created_at:
                 t.sla_due_at = add_business_hours(
                     t.created_at, SLA_HOURS.get(new_priority, SLA_HOURS[Priority.NORMAL])
                 )
-        Ticket.objects.bulk_update(affected, ['sla_due_at'], batch_size=500)
+        count = Ticket.objects.bulk_update(affected, ['priority', 'sla_due_at'], batch_size=500)
+        for t in affected:
+            _audit_ticket(request, t, f'biletinin önceliği "{t.get_priority_display()}" olarak değiştirildi (toplu işlem).')
         messages.success(request, f'{count} biletin önceliği "{dict(Priority.choices)[new_priority]}" olarak ayarlandı.')
 
     else:
@@ -1196,22 +1260,24 @@ def ticket_bulk_action_view(request):
 # Bilet eki silme — Yükleyen, talep sahibi veya ilgili Manager/Admin
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_attachment_delete_view(request, pk):
     attachment = get_object_or_404(TicketAttachment.objects.select_related('ticket'), pk=pk)
     ticket = attachment.ticket
     user = request.user
 
-    is_uploader = (attachment.uploaded_by == user)
+    is_uploader = attachment.uploaded_by == user and not _departmentless_staff(user, ticket)
     is_sender_before_assign = (ticket.sender == user and ticket.assigned_to is None)
     is_owner = is_uploader or is_sender_before_assign
     is_admin = user.role == Role.ADMIN
     is_dept_manager = (
-        user.role == Role.MANAGER and ticket.department_id == user.department_id
+        user.role == Role.MANAGER and _same_department(user, ticket)
     )
 
     if not (is_owner or is_admin or is_dept_manager):
         return HttpResponseForbidden('Bu eki silme yetkiniz yok.')
 
+    _audit_ticket(request, ticket, f'biletinden "{attachment.filename}" eki silindi.')
     attachment.delete()
     messages.info(request, 'Dosya eki silindi.')
     return redirect('tickets:ticket_detail', pk=ticket.pk)
@@ -1220,6 +1286,7 @@ def ticket_attachment_delete_view(request, pk):
 # Bilet silme — Talep sahibi (OPEN), ilgili Manager veya Admin
 @login_required
 @require_POST
+@transaction.atomic
 def ticket_delete_view(request, pk):
     ticket = get_object_or_404(Ticket, pk=pk)
     user = request.user
@@ -1228,7 +1295,7 @@ def ticket_delete_view(request, pk):
     is_admin = (user.role == Role.ADMIN)
     is_dept_manager = (
         user.role == Role.MANAGER
-        and ticket.department == user.department
+        and _same_department(user, ticket)
     )
 
     if not (is_sender_open or is_admin or is_dept_manager):
@@ -1237,6 +1304,7 @@ def ticket_delete_view(request, pk):
         )
 
     ticket_pk = ticket.pk
+    _audit_ticket(request, ticket, 'bileti silindi.')
     ticket.delete()
 
     messages.success(request, f'Bilet #{ticket_pk} başarıyla silindi.')
@@ -1282,6 +1350,7 @@ class KanbanView(LoginRequiredMixin, TemplateView):
 
 # AJAX kanban drop
 @login_required
+@transaction.atomic
 def ticket_change_status_view(request, pk):
     if request.method != 'POST':
         return JsonResponse({'ok': False, 'error': 'Sadece POST.'}, status=405)
@@ -1294,11 +1363,11 @@ def ticket_change_status_view(request, pk):
         return JsonResponse({'ok': False, 'error': 'Geçersiz durum.'}, status=400)
 
     if target == Status.IN_PROGRESS and ticket.status == Status.OPEN:
-        if user.role not in (Role.AGENT, Role.MANAGER) or ticket.department_id != user.department_id:
+        if user.role not in (Role.AGENT, Role.MANAGER) or not _same_department(user, ticket):
             return JsonResponse({'ok': False, 'error': 'Bu departmandan değilsiniz.'}, status=403)
         ticket.take_into_process(personnel=user)
         log_ticket_action(ticket, user, f'{user.get_full_name() or user.username} bileti üstlendi.',
-                          action_type=TicketActionType.TAKEN)
+                          request=request, action_type=TicketActionType.TAKEN)
         if ticket.sender:
             Notification.objects.create(
                 recipient=ticket.sender, ticket=ticket,
@@ -1307,14 +1376,14 @@ def ticket_change_status_view(request, pk):
         return JsonResponse({'ok': True, 'status': ticket.status})
 
     if target == Status.RESOLVED and ticket.status == Status.IN_PROGRESS:
-        if not (ticket.assigned_to == user or user.role == Role.ADMIN):
+        if not (user.role == Role.ADMIN or (ticket.assigned_to == user and not _departmentless_staff(user, ticket))):
             return JsonResponse({'ok': False, 'error': 'Bileti üstlenen veya Admin çözüm işaretleyebilir.'}, status=403)
         note = request.POST.get('resolution_note', '').strip()
         if not note:
             return JsonResponse({'ok': False, 'error': 'Çözüm notu zorunludur.'}, status=400)
         ticket.mark_resolved(resolution_note=note)
         log_ticket_action(ticket, user, f'Bilet çözüldü olarak işaretlendi. Çözüm: {note[:100]}',
-                          action_type=TicketActionType.RESOLVED)
+                          request=request, action_type=TicketActionType.RESOLVED)
         if ticket.sender:
             Notification.objects.create(
                 recipient=ticket.sender, ticket=ticket,
@@ -1330,7 +1399,7 @@ def ticket_change_status_view(request, pk):
             return JsonResponse({'ok': False, 'error': 'Sadece Admin kilitlenmiş bileti yeniden açabilir.'}, status=403)
         ticket.reopen()
         log_ticket_action(ticket, user, 'Bilet yeniden açıldı.',
-                          action_type=TicketActionType.REOPENED)
+                          request=request, action_type=TicketActionType.REOPENED)
         return JsonResponse({'ok': True, 'status': ticket.status})
 
     return JsonResponse({'ok': False, 'error': 'Geçersiz durum geçişi.'}, status=400)

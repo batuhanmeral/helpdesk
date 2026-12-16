@@ -1,14 +1,18 @@
 from datetime import datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from django.test import SimpleTestCase, TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import DatabaseError, transaction
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from departments.models import Category, Department
-from identity.models import Role, User
+from identity.models import AuditLog, Role, User
+from notifications.models import Notification
 from tickets.models import (
     MAX_ACTIVE_TICKETS_PER_AGENT, MAX_REOPENS, CannedResponse, Priority, Status,
-    Ticket, TicketComment, add_business_hours, business_seconds_between,
+    Ticket, TicketAttachment, TicketComment, TicketHistory, add_business_hours, business_seconds_between,
     format_duration_short,
 )
 
@@ -580,3 +584,338 @@ class CannedResponseTests(TicketFactoryMixin, TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertFalse(CannedResponse.objects.filter(title='Uyumsuz').exists())
+
+
+@override_settings(STORAGES={
+    'default': {'BACKEND': 'django.core.files.storage.InMemoryStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+})
+class TicketOperationTests(TicketFactoryMixin, TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = cls.create_department()
+        cls.other = cls.create_department('HR')
+        cls.sender = cls.create_user('sender', Role.EMPLOYEE)
+        cls.agent = cls.create_user('agent', Role.AGENT, cls.dept)
+        cls.admin = cls.create_user('admin', Role.ADMIN)
+        cls.form = {
+            'subject': 'Printer', 'message': 'Paper jam',
+            'department': cls.dept.pk, 'priority': Priority.NORMAL,
+        }
+
+    def post(self, user, route, ticket=None, **data):
+        self.client.force_login(user)
+        url = reverse('tickets:ticket_' + route, args=[ticket.pk] if ticket else [])
+        return self.client.post(url, data, REMOTE_ADDR='192.0.2.1')
+
+    def pdf(self):
+        return SimpleUploadedFile('file.pdf', b'%PDF-1.7')
+
+    def test_invalid_ticket_upload_saves_nothing(self):
+        ticket = self.create_ticket(self.sender)
+        for action, instance in [('create', None), ('update', ticket)]:
+            for files, error in [
+                ([self.pdf(), SimpleUploadedFile('bad.html', b'bad')], 'desteklenmiyor'),
+                ([SimpleUploadedFile('bad.pdf', b'bad')], 'uyuşmuyor'),
+                ([self.pdf() for _ in range(6)], '5 dosya'),
+            ]:
+                with self.subTest(action=action, error=error):
+                    response = self.post(self.sender, action, instance, **self.form, attachments=files)
+                    self.assertContains(response, error)
+                    self.assertEqual(Ticket.objects.count(), 1)
+                    self.assertEqual(Ticket.objects.get().subject, ticket.subject)
+                    self.assertFalse(TicketAttachment.objects.exists())
+                    self.assertFalse(TicketHistory.objects.exists())
+                    self.assertFalse(Notification.objects.exists())
+
+    def test_five_valid_files_are_saved_intact(self):
+        response = self.post(self.sender, 'create', **self.form, attachments=[self.pdf() for _ in range(5)])
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual([a.file.read() for a in TicketAttachment.objects.all()], [b'%PDF-1.7'] * 5)
+
+    def test_invalid_comment_upload_does_not_stamp_reply(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        with patch('tickets.validators.MAX_FILE_SIZE', 4):
+            response = self.post(self.agent, 'add_comment', ticket, content='Reply', comment_attachment=self.pdf())
+        self.assertEqual(response.status_code, 302)
+        self.assertContains(self.client.get(response.url), 'sınırını aşıyor')
+        self.assertFalse(ticket.comments.exists())
+        self.assertFalse(Notification.objects.exists())
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.first_response_at)
+
+    def test_multiple_comment_files_cannot_hide_invalid_upload(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        files = [SimpleUploadedFile('bad.html', b'bad'), self.pdf()]
+        response = self.post(self.agent, 'add_comment', ticket, comment_attachment=files)
+        self.assertEqual(response.status_code, 302)
+        self.assertContains(self.client.get(response.url), 'tek dosya')
+        self.assertFalse(ticket.comments.exists())
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.first_response_at)
+
+    def test_admin_requester_cannot_read_or_write_notes(self):
+        ticket = self.create_ticket(self.admin, self.dept)
+        self.post(self.agent, 'add_comment', ticket, content='Private', is_internal='1')
+        response = self.post(self.admin, 'add_comment', ticket, content='Hidden', is_internal='1')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(ticket.comments.get().content, 'Private')
+        response = self.client.get(reverse('tickets:ticket_detail', args=[ticket.pk]))
+        self.assertNotContains(response, 'Private')
+        self.assertFalse(response.context['comments'])
+        self.assertFalse(response.context['can_post_internal'])
+        self.assertEqual(response.context['internal_note_count'], 0)
+        self.assertFalse(response.context['history'])
+        self.assertFalse(Notification.objects.filter(recipient=self.admin).exists())
+        self.assertFalse(AuditLog.objects.filter(ticket=ticket).exists())
+
+    def test_missing_department_does_not_grant_staff_access(self):
+        ticket = self.create_ticket(self.sender)
+        before = Ticket.objects.values().get()
+        attachment = TicketAttachment.objects.create(ticket=ticket, uploaded_by=self.sender, file=self.pdf())
+        for role in (Role.MANAGER, Role.AGENT):
+            user = self.create_user(role, role)
+            own_upload = ticket.attachments.create(file=self.pdf(), uploaded_by=user)
+            self.client.force_login(user)
+            detail = self.client.get(reverse('tickets:ticket_detail', args=[ticket.pk]))
+            self.assertEqual(detail.status_code, 404)
+            self.assertEqual(Ticket.objects.values().get(), before)
+            for action, target, data in [
+                ('take', ticket, {}),
+                ('transfer', ticket, {'department': self.dept.pk}),
+                ('assign', ticket, {'personnel_id': self.agent.pk}),
+                ('add_comment', ticket, {'content': 'Reply'}),
+                ('change_status', ticket, {'status': Status.IN_PROGRESS}),
+                ('attachment_delete', attachment, {}),
+                ('attachment_delete', own_upload, {}),
+                ('delete', ticket, {}),
+                ('bulk_action', None, {'action': 'delete', 'ticket_ids': [ticket.pk]}),
+            ]:
+                with self.subTest(role=role, action=action):
+                    response = self.post(user, action, target, **data)
+                    self.assertEqual(response.status_code, 403)
+                    self.assertEqual(Ticket.objects.values().get(), before)
+                    self.assertTrue(ticket.attachments.filter(pk=attachment.pk).exists())
+                    self.assertTrue(ticket.attachments.filter(pk=own_upload.pk).exists())
+                    self.assertFalse(ticket.comments.exists())
+                    self.assertFalse(AuditLog.objects.exists())
+
+    def test_missing_department_blocks_reopen_and_stale_assignment(self):
+        manager = self.create_user('manager', Role.MANAGER)
+        ticket = self.create_ticket(self.sender, status=Status.ESCALATED)
+        response = self.post(manager, 'reopen', ticket)
+        self.assertEqual(response.status_code, 403)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Status.ESCALATED)
+        ticket.take_into_process(manager)
+        for action in ('resolve', 'change_status'):
+            response = self.post(manager, action, ticket, resolution_note='Done', status=Status.RESOLVED)
+            self.assertEqual(response.status_code, 403)
+            ticket.refresh_from_db()
+            self.assertEqual(ticket.status, Status.IN_PROGRESS)
+
+    def test_existing_assignment_and_upload_rights_after_department_change(self):
+        ticket = self.create_ticket(self.sender, self.other, assigned_to=self.agent, status=Status.IN_PROGRESS)
+        attachment = ticket.attachments.create(file=self.pdf(), uploaded_by=self.agent)
+        self.assertEqual(self.post(self.agent, 'attachment_delete', attachment).status_code, 302)
+        self.assertFalse(ticket.attachments.exists())
+        self.assertEqual(self.post(self.agent, 'resolve', ticket, resolution_note='OK').status_code, 302)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Status.RESOLVED)
+
+    def test_departmentless_sender_and_admin_keep_access(self):
+        manager = self.create_user('manager', Role.MANAGER)
+        ticket = self.create_ticket(manager)
+        for user in (manager, self.admin):
+            self.assertEqual(self.post(user, 'add_comment', ticket, content='Hello').status_code, 302)
+            response = self.client.get(reverse('tickets:ticket_detail', args=[ticket.pk]))
+            self.assertContains(response, 'Hello')
+            self.assertNotContains(response, reverse('tickets:ticket_take', args=[ticket.pk]))
+            if user == manager:
+                self.assertNotContains(response, reverse('tickets:ticket_transfer', args=[ticket.pk]))
+        self.assertEqual(ticket.comments.count(), 2)
+
+    def test_malformed_filters_are_ignored(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        self.client.force_login(self.admin)
+        for view in ('audit_log', 'ticket_list'):
+            for query in ({'date_from': 'bad', 'date_to': '2026-02-30'}, {'department': '²', 'actor': '²'},
+                          {'tag': '²', 'assigned_to': '²', 'category': '²', 'sender': '²'}):
+                with self.subTest(view=view, query=query):
+                    response = self.client.get(reverse('tickets:' + view), query)
+                    self.assertEqual(response.status_code, 200)
+                    if view == 'ticket_list':
+                        self.assertIn(ticket, response.context['tickets'])
+
+    def test_invalid_post_ids_do_not_change_ticket(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        for action, target, data in [
+            ('transfer', ticket, {'department': 'bad'}),
+            ('transfer', ticket, {'department': self.other.pk, 'category': 'bad'}),
+            ('bulk_action', None, {'action': 'delete', 'ticket_ids': [ticket.pk, 'bad']}),
+        ]:
+            with self.subTest(action=action, data=data):
+                response = self.post(self.admin, action, target, **data)
+                self.assertEqual(response.status_code, 302)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.department, self.dept)
+                self.assertFalse(ticket.history.exists())
+        ticket.status = Status.CLOSED
+        ticket.save()
+        response = self.post(self.sender, 'rate_csat', ticket, rating='²')
+        self.assertEqual(response.status_code, 302)
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.csat_rating)
+
+    def test_invalid_canned_id_does_not_break_locked_ticket_comments(self):
+        for status in (Status.CLOSED, Status.ESCALATED):
+            ticket = self.create_ticket(self.sender, self.dept, status=status)
+            response = self.post(self.sender, 'add_comment', ticket, canned_response='²', comment_attachment=self.pdf())
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(ticket.comments.get().attachment.read(), b'%PDF-1.7')
+
+    def test_create_notification_failure_rolls_back_auto_assignment(self):
+        with patch.object(Notification.objects, 'create', side_effect=DatabaseError), self.assertRaises(DatabaseError):
+            self.post(self.sender, 'create', **self.form)
+        self.assertFalse(Ticket.objects.exists())
+        self.assertFalse(TicketHistory.objects.exists())
+        self.assertFalse(AuditLog.objects.exists())
+        self.dept.refresh_from_db()
+        self.assertIsNone(self.dept.last_auto_assigned_id)
+
+    def test_failed_history_or_notification_restores_ticket(self):
+        for action, user, status, manager, method, data in [
+            ('take', self.agent, Status.OPEN, TicketHistory.objects, 'create', {}),
+            ('update', self.sender, Status.OPEN, TicketHistory.objects, 'create', self.form),
+            ('assign', self.admin, Status.OPEN, Notification.objects, 'create', {'personnel_id': self.agent.pk}),
+            ('transfer', self.agent, Status.OPEN, Notification.objects, 'create', {'department': self.other.pk}),
+            ('resolve', self.admin, Status.IN_PROGRESS, Notification.objects, 'create', {'resolution_note': 'OK'}),
+            ('confirm_resolution', self.sender, Status.RESOLVED, Notification.objects, 'bulk_create', {}),
+            ('reject_resolution', self.sender, Status.RESOLVED, Notification.objects, 'bulk_create', {'reason': 'No'}),
+            ('reopen', self.admin, Status.CLOSED, Notification.objects, 'bulk_create', {}),
+            ('rate_csat', self.sender, Status.CLOSED, TicketHistory.objects, 'create', {'rating': 4}),
+            ('change_status', self.agent, Status.OPEN, TicketHistory.objects, 'create', {'status': Status.IN_PROGRESS}),
+            ('add_comment', self.agent, Status.OPEN, Notification.objects, 'create', {'content': 'Reply'}),
+        ]:
+            with self.subTest(action=action):
+                ticket = self.create_ticket(self.sender, self.dept, status=status)
+                row = Ticket.objects.filter(pk=ticket.pk).values()
+                before = row.get()
+                with patch.object(manager, method, side_effect=DatabaseError), self.assertRaises(DatabaseError):
+                    self.post(user, action, ticket, **data)
+                self.assertEqual(row.get(), before)
+                self.assertFalse(ticket.history.exists())
+                self.assertFalse(ticket.comments.exists())
+                self.assertFalse(ticket.audit_logs.exists())
+
+    def test_bulk_failure_rolls_back_all_tickets(self):
+        for action, status in [('resolve', Status.IN_PROGRESS), ('reopen', Status.CLOSED),
+                               ('priority:URGENT', Status.OPEN), ('delete', Status.OPEN)]:
+            with self.subTest(action=action):
+                ids = [self.create_ticket(self.sender, self.dept, status=status).pk for _ in range(2)]
+                rows = Ticket.objects.filter(pk__in=ids).order_by('pk').values()
+                before = list(rows)
+                with patch.object(AuditLog.objects, 'create', side_effect=[None, DatabaseError]), self.assertRaises(DatabaseError):
+                    self.post(self.admin, 'bulk_action', action=action, ticket_ids=ids)
+                self.assertEqual(list(rows.all()), before)
+                self.assertFalse(TicketHistory.objects.exists())
+                self.assertFalse(Notification.objects.exists())
+
+    def test_user_audit_has_ip_but_auto_assignment_does_not(self):
+        self.post(self.sender, 'create', **self.form)
+        ticket = Ticket.objects.get()
+        self.assertEqual(ticket.audit_logs.get(actor=self.sender).ip_address, '192.0.2.1')
+        self.assertIsNone(ticket.audit_logs.get(actor=None).ip_address)
+        self.post(self.agent, 'change_status', ticket, status=Status.RESOLVED, resolution_note='Done')
+        self.post(self.sender, 'confirm_resolution', ticket)
+        self.post(self.sender, 'rate_csat', ticket, rating=5)
+        self.assertEqual(ticket.audit_logs.filter(ip_address='192.0.2.1').count(), 4)
+
+    def test_assignment_and_lifecycle_audits_have_ip(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        for index, (user, route, data) in enumerate([
+            (self.sender, 'update', self.form),
+            (self.admin, 'assign', {'personnel_id': self.agent.pk}),
+            (self.admin, 'assign', {}),
+            (self.agent, 'take', {}),
+            (self.agent, 'resolve', {'resolution_note': 'Done'}),
+            (self.sender, 'reject_resolution', {'reason': 'Retry'}),
+            (self.agent, 'transfer', {'department': self.other.pk}),
+        ], start=1):
+            with self.subTest(route=route):
+                response = self.post(user, route, ticket, **data)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(ticket.audit_logs.filter(ip_address='192.0.2.1').count(), index)
+
+    def test_bulk_priority_and_deadline_use_one_write(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        with patch.object(Ticket.objects, 'bulk_update', wraps=Ticket.objects.bulk_update) as update:
+            self.post(self.admin, 'bulk_action', action='priority:URGENT', ticket_ids=[ticket.pk])
+        update.assert_called_once()
+        self.assertCountEqual(update.call_args.args[1], ['priority', 'sla_due_at'])
+
+    def test_bulk_audit_and_priority_deadline(self):
+        ticket = self.create_ticket(self.sender, self.dept, status=Status.IN_PROGRESS)
+        for action in ('priority:URGENT', 'resolve', 'reopen'):
+            if action == 'reopen':
+                ticket.confirm_resolution()
+            response = self.post(self.admin, 'bulk_action', action=action, ticket_ids=[ticket.pk])
+            self.assertEqual(response.status_code, 302)
+            ticket.refresh_from_db()
+            entry = ticket.audit_logs.first()
+            self.assertEqual(entry.actor, self.admin)
+            self.assertEqual(entry.ip_address, '192.0.2.1')
+            self.assertIn(ticket.code, entry.target_repr)
+            if action == 'priority:URGENT':
+                self.assertEqual(ticket.priority, Priority.URGENT)
+                self.assertEqual(ticket.sla_due_at, add_business_hours(ticket.created_at, 4))
+        self.assertEqual(ticket.audit_logs.count(), 3)
+        self.assertEqual(ticket.status, Status.OPEN)
+
+    def test_delete_audit_survives_and_files_wait_for_commit(self):
+        for action in ('attachment_delete', 'delete', 'bulk_action'):
+            with self.subTest(action=action):
+                ticket = self.create_ticket(self.sender, self.dept)
+                attachment = ticket.attachments.create(file=self.pdf(), uploaded_by=self.sender)
+                comment = ticket.comments.create(author=self.sender, attachment=self.pdf())
+                file, note = attachment.file, comment.attachment
+                with self.captureOnCommitCallbacks(execute=True):
+                    if action == 'bulk_action':
+                        response = self.post(self.admin, action, action='delete', ticket_ids=[ticket.pk])
+                    else:
+                        response = self.post(self.admin, action, attachment if action == 'attachment_delete' else ticket)
+                    self.assertEqual(response.status_code, 302)
+                    self.assertTrue(file.storage.exists(file.name))
+                    self.assertTrue(note.storage.exists(note.name))
+                self.assertFalse(file.storage.exists(file.name))
+                self.assertEqual(note.storage.exists(note.name), action == 'attachment_delete')
+                entry = AuditLog.objects.get(action__contains=ticket.code)
+                self.assertIn(ticket.subject, entry.action)
+                self.assertEqual(entry.ip_address, '192.0.2.1')
+                self.assertEqual(entry.ticket_id, ticket.pk if action == 'attachment_delete' else None)
+
+    def test_delete_failure_rolls_back_audit(self):
+        ticket = self.create_ticket(self.sender)
+        attachment = ticket.attachments.create(file=self.pdf(), uploaded_by=self.sender)
+        for action, target in [('attachment_delete', attachment), ('delete', ticket)]:
+            with self.subTest(action=action):
+                with patch.object(type(target), 'delete', side_effect=DatabaseError), self.assertRaises(DatabaseError):
+                    self.post(self.admin, action, target)
+                self.assertTrue(ticket.attachments.exists())
+                self.assertFalse(AuditLog.objects.exists())
+
+    def test_delete_rollback_keeps_files(self):
+        ticket = self.create_ticket(self.sender)
+        file = ticket.attachments.create(file=self.pdf(), uploaded_by=self.sender).file
+        note = ticket.comments.create(author=self.sender, attachment=self.pdf()).attachment
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():
+                self.post(self.admin, 'delete', ticket)
+                self.assertFalse(Ticket.objects.exists())
+                transaction.set_rollback(True)
+        self.assertTrue(ticket.attachments.exists())
+        self.assertTrue(ticket.comments.exists())
+        self.assertTrue(file.storage.exists(file.name))
+        self.assertTrue(note.storage.exists(note.name))
+        self.assertFalse(AuditLog.objects.exists())
