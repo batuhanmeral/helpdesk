@@ -14,6 +14,7 @@ from django.urls import reverse_lazy
 from django.http import HttpResponseForbidden, JsonResponse
 from django.contrib import messages
 from django.db.models import Q, Case, When, IntegerField, F
+from django.db.models.functions import Coalesce
 
 from .models import (
     Ticket, Status, Priority, TicketHistory, TicketActionType, TicketComment,
@@ -593,7 +594,7 @@ def ticket_take_view(request, pk):
     if user.role not in (Role.AGENT, Role.MANAGER):
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
 
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
     if not _same_department(user, ticket):
         return HttpResponseForbidden('Bu bilet sizin departmanınıza ait değildir.')
@@ -626,7 +627,7 @@ def ticket_take_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_assign_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     is_admin = (user.role == Role.ADMIN)
@@ -727,7 +728,7 @@ def ticket_assign_view(request, pk):
 @transaction.atomic
 def ticket_resolve_view(request, pk):
     user = request.user
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
     is_assigned = ticket.assigned_to == user and not _departmentless_staff(user, ticket)
     is_admin = (user.role == Role.ADMIN)
@@ -771,7 +772,7 @@ def ticket_resolve_view(request, pk):
 @login_required
 @transaction.atomic
 def ticket_transfer_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     if user.role not in (Role.AGENT, Role.MANAGER, Role.ADMIN):
@@ -990,7 +991,7 @@ def ticket_add_comment_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_confirm_resolution_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     if ticket.sender != user:
@@ -1021,7 +1022,7 @@ def ticket_confirm_resolution_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_reject_resolution_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     if ticket.sender != user:
@@ -1084,7 +1085,7 @@ def ticket_reject_resolution_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_rate_csat_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     if ticket.sender != user:
@@ -1122,7 +1123,7 @@ def ticket_rate_csat_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_reopen_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     is_admin = user.role == Role.ADMIN
@@ -1180,12 +1181,13 @@ def ticket_bulk_action_view(request):
         qs = qs.filter(department=user.department)
 
     if action == 'resolve':
-        from django.utils import timezone
         target = qs.filter(status=Status.IN_PROGRESS)
         affected = list(target.select_related('sender'))
+        now = timezone.now()
         count = target.filter(pk__in=[t.pk for t in affected]).update(
             status=Status.RESOLVED,
-            resolved_at=timezone.now(),
+            resolved_at=now, first_response_at=Coalesce('first_response_at', now),
+            updated_at=now,
             resolution_note='Toplu işlem ile çözüldü olarak işaretlendi.',
             resolution_confirmed=None,
             closed_at=None,
@@ -1216,6 +1218,7 @@ def ticket_bulk_action_view(request):
             status=Status.OPEN, assigned_to=None, closed_at=None,
             resolved_at=None, resolution_confirmed=None,
             reopen_count=0, rejection_reason='', escalated_at=None,
+            csat_rating=None, updated_at=timezone.now(),
         )
         for t in affected:
             t.status = Status.OPEN
@@ -1355,7 +1358,7 @@ def ticket_change_status_view(request, pk):
     if request.method != 'POST':
         return JsonResponse({'ok': False, 'error': 'Sadece POST.'}, status=405)
 
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
     target = request.POST.get('status', '')
 

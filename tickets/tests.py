@@ -3,16 +3,18 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.db import DatabaseError, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from departments.models import Category, Department
 from identity.models import AuditLog, Role, User
 from notifications.models import Notification
 from tickets.models import (
-    MAX_ACTIVE_TICKETS_PER_AGENT, MAX_REOPENS, CannedResponse, Priority, Status,
-    Ticket, TicketAttachment, TicketComment, TicketHistory, add_business_hours, business_seconds_between,
+    AUTO_CLOSE_DAYS, MAX_ACTIVE_TICKETS_PER_AGENT, MAX_REOPENS, CannedResponse, Priority, Status,
+    Ticket, TicketActionType, TicketAttachment, TicketComment, TicketHistory, add_business_hours, business_seconds_between,
     format_duration_short,
 )
 
@@ -301,6 +303,27 @@ class FirstResponseTimeTests(TicketFactoryMixin, TestCase):
         self.assertFalse(ticket.mark_first_response(at=first + timedelta(hours=5)))
         ticket.refresh_from_db()
         self.assertEqual(ticket.first_response_at, first)
+
+    def test_stale_first_response_loses_and_refreshes(self):
+        ticket = self.create_ticket(self.employee, self.dept)
+        stale = Ticket.objects.get(pk=ticket.pk)
+        first = ticket.created_at + timedelta(minutes=1)
+        self.assertTrue(ticket.mark_first_response(at=first))
+        self.assertGreater(ticket.updated_at, stale.updated_at)
+        self.assertFalse(stale.mark_first_response(at=first + timedelta(minutes=5)))
+        self.assertEqual(stale.first_response_at, first)
+        self.assertEqual(stale.updated_at, ticket.updated_at)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.first_response_at, first)
+
+    def test_stale_resolution_preserves_first_response(self):
+        ticket = self.create_ticket(self.employee, self.dept)
+        stale = Ticket.objects.get(pk=ticket.pk)
+        ticket.mark_first_response(at=ticket.created_at)
+        stale.mark_resolved()
+        self.assertEqual(stale.first_response_at, ticket.created_at)
+        stale.refresh_from_db()
+        self.assertEqual(stale.first_response_at, ticket.created_at)
 
     def test_duration_measured_in_business_hours(self):
         ticket = self.create_ticket(self.employee, self.dept)
@@ -808,6 +831,101 @@ class TicketOperationTests(TicketFactoryMixin, TestCase):
                 self.assertFalse(ticket.history.exists())
                 self.assertFalse(ticket.comments.exists())
                 self.assertFalse(ticket.audit_logs.exists())
+
+    def test_single_and_bulk_resolution_timestamps(self):
+        now = timezone.now()
+        for first in (None, now - timedelta(hours=1)):
+            single, bulk = [
+                self.create_ticket(self.sender, self.dept, status=Status.IN_PROGRESS, first_response_at=first)
+                for _ in range(2)
+            ]
+            with patch('django.utils.timezone.now', return_value=now):
+                self.post(self.admin, 'resolve', single, resolution_note='Done')
+                self.post(self.admin, 'bulk_action', action='resolve', ticket_ids=[bulk.pk])
+            for ticket in (single, bulk):
+                with self.subTest(ticket=ticket.pk, first=first):
+                    ticket.refresh_from_db()
+                    self.assertEqual(ticket.status, Status.RESOLVED)
+                    self.assertEqual(ticket.resolved_at, now)
+                    self.assertEqual(ticket.first_response_at, first or now)
+                    self.assertEqual(ticket.updated_at, now)
+
+    def test_reopen_starts_new_rating_cycle(self):
+        other = self.create_user('other', Role.AGENT, self.dept)
+        for bulk in (False, True):
+            with self.subTest(bulk=bulk):
+                ticket = self.create_ticket(self.sender, self.dept, assigned_to=self.agent, status=Status.CLOSED)
+                self.post(self.sender, 'rate_csat', ticket, rating=5)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.csat_rating, 5)
+                rated_at = ticket.updated_at
+                if bulk:
+                    self.post(self.admin, 'bulk_action', action='reopen', ticket_ids=[ticket.pk])
+                else:
+                    self.post(self.admin, 'reopen', ticket)
+                ticket.refresh_from_db()
+                self.assertGreater(ticket.updated_at, rated_at)
+                self.post(other, 'take', ticket)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.assigned_to, other)
+                self.assertIsNone(ticket.csat_rating)
+                self.post(other, 'resolve', ticket, resolution_note='Done')
+                self.post(self.sender, 'confirm_resolution', ticket)
+                self.post(self.sender, 'rate_csat', ticket, rating=3)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.csat_rating, 3)
+                ratings = TicketHistory.objects.filter(ticket=ticket, action_type=TicketActionType.CSAT_RATED)
+                self.assertEqual(ratings.count(), 2)
+                self.assertTrue(ratings.filter(action__contains='5/5').exists())
+
+    def test_ticket_transitions_lock_only_the_ticket(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        for user, route, data in [
+            (self.agent, 'take', {}),
+            (self.admin, 'assign', {}),
+            (self.agent, 'change_status', {'status': Status.IN_PROGRESS}),
+            (self.agent, 'resolve', {'resolution_note': 'Done'}),
+            (self.sender, 'reject_resolution', {'reason': 'Retry'}),
+            (self.agent, 'resolve', {'resolution_note': 'Fixed'}),
+            (self.sender, 'confirm_resolution', {}),
+            (self.sender, 'rate_csat', {'rating': 5}),
+            (self.admin, 'reopen', {}),
+            (self.agent, 'take', {}),
+            (self.agent, 'transfer', {'department': self.other.pk}),
+        ]:
+            with self.subTest(route=route), patch.object(
+                Ticket.objects, 'select_for_update', wraps=Ticket.objects.select_for_update,
+            ) as lock:
+                response = self.post(user, route, ticket, **data)
+                self.assertEqual(response.status_code, 200 if route == 'change_status' else 302)
+                lock.assert_called_once_with(of=('self',))
+
+    def test_auto_close_rechecks_candidates_under_lock(self):
+        old = timezone.now() - timedelta(days=AUTO_CLOSE_DAYS + 1)
+        rejected, recent, eligible = [
+            self.create_ticket(self.sender, self.dept, status=Status.RESOLVED, resolved_at=old)
+            for _ in range(3)
+        ]
+
+        def start_transaction():
+            if command_db.atomic.call_count == 1:
+                rejected.reject_resolution('Retry')
+                recent.mark_resolved()
+            return transaction.atomic()
+
+        with patch('tickets.management.commands.auto_close_resolved.transaction') as command_db:
+            command_db.atomic.side_effect = start_transaction
+            call_command('auto_close_resolved', verbosity=0)
+        rejected.refresh_from_db()
+        recent.refresh_from_db()
+        eligible.refresh_from_db()
+        self.assertEqual(rejected.status, Status.IN_PROGRESS)
+        self.assertIsNone(rejected.closed_at)
+        self.assertEqual(recent.status, Status.RESOLVED)
+        self.assertIsNone(recent.closed_at)
+        self.assertEqual(eligible.status, Status.CLOSED)
+        self.assertEqual(TicketHistory.objects.get().ticket, eligible)
+        self.assertEqual(Notification.objects.get().ticket, eligible)
 
     def test_bulk_failure_rolls_back_all_tickets(self):
         for action, status in [('resolve', Status.IN_PROGRESS), ('reopen', Status.CLOSED),

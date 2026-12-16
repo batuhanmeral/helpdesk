@@ -45,8 +45,11 @@ class Command(BaseCommand):
             return
 
         closed_count = 0
-        for ticket in qs:
+        for pk in qs.values_list('pk', flat=True):
             with transaction.atomic():
+                ticket = qs.select_for_update(of=('self',)).filter(pk=pk).first()
+                if ticket is None:
+                    continue
                 ticket.auto_close()
                 TicketHistory.objects.create(
                     ticket=ticket,

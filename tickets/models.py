@@ -2,6 +2,7 @@ from datetime import time, timedelta
 
 from django.conf import settings
 from django.db import models, transaction
+from django.db.models.functions import Coalesce
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from django.utils import timezone
@@ -408,11 +409,12 @@ class Ticket(models.Model):
     def mark_first_response(self, at=None):
         """İlk personel yanıtını damgalar. Idempotent: yalnızca boşsa yazar,
         böylece sonraki yanıtlar metriği bozmaz. Yazdıysa True döner."""
-        if self.first_response_at is not None:
-            return False
-        self.first_response_at = at or timezone.now()
-        self.save(update_fields=['first_response_at', 'updated_at'])
-        return True
+        now = timezone.now()
+        updated = Ticket.objects.filter(pk=self.pk, first_response_at__isnull=True).update(
+            first_response_at=at or now, updated_at=now,
+        )
+        self.refresh_from_db(fields=['first_response_at', 'updated_at'])
+        return updated == 1
 
     def take_into_process(self, personnel):
         self.assigned_to = personnel
@@ -472,10 +474,11 @@ class Ticket(models.Model):
         self.reopen_count = 0
         self.rejection_reason = ''
         self.escalated_at = None
+        self.csat_rating = None
         self.save(update_fields=[
             'status', 'assigned_to', 'closed_at', 'resolved_at',
             'resolution_confirmed', 'reopen_count', 'rejection_reason',
-            'escalated_at', 'updated_at',
+            'escalated_at', 'csat_rating', 'updated_at',
         ])
 
     def mark_resolved(self, resolution_note=''):
@@ -484,15 +487,12 @@ class Ticket(models.Model):
         self.resolved_at = timezone.now()
         self.resolution_confirmed = None
         self.closed_at = None
-        fields = [
-            'status', 'resolution_note', 'resolved_at',
+        self.first_response_at = Coalesce('first_response_at', self.resolved_at)
+        self.save(update_fields=[
+            'status', 'resolution_note', 'resolved_at', 'first_response_at',
             'resolution_confirmed', 'closed_at', 'updated_at',
-        ]
-        # Hiç yorum yazılmadan çözülen bilette çözüm, ilk yanıtın kendisidir.
-        if self.first_response_at is None:
-            self.first_response_at = self.resolved_at
-            fields.append('first_response_at')
-        self.save(update_fields=fields)
+        ])
+        self.refresh_from_db(fields=['first_response_at'])
 
     def confirm_resolution(self):
         self.status = Status.CLOSED
