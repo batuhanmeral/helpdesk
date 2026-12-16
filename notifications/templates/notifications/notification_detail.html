@@ -46,6 +46,15 @@
 
         <!-- Aksiyonlar -->
         <div class="d-flex gap-2">
+            {% if not notification.is_read %}
+                <form method="post" action="{% url 'notifications:notification_mark_read' notification.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="detail">
+                    <button type="submit" class="btn btn-outline-primary">
+                        <i class="bi bi-check me-1"></i>{% trans "Okundu işaretle" %}
+                    </button>
+                </form>
+            {% endif %}
             {% if notification.ticket %}
                 <a href="{% url 'tickets:ticket_detail' notification.ticket.pk %}" class="btn btn-dark">
                     <i class="bi bi-ticket-perforated me-1"></i>{% trans "Bilete Git" %}

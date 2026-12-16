@@ -30,7 +30,7 @@ class NotificationListView(LoginRequiredMixin, ListView):
         return context
 
 
-# Bildirim detay — bildirimi görüntüle ve okundu olarak işaretle
+# Notification detail: read-only, never mutates is_read on GET.
 class NotificationDetailView(LoginRequiredMixin, DetailView):
     model = Notification
     template_name = 'notifications/notification_detail.html'
@@ -41,14 +41,10 @@ class NotificationDetailView(LoginRequiredMixin, DetailView):
             recipient=self.request.user,
         ).select_related('ticket')
 
-    def get_object(self, queryset=None):
-        obj = super().get_object(queryset)
-        obj.mark_as_read()
-        return obj
-
 
 # Tek bildirimi okundu olarak işaretle
 @login_required
+@require_POST
 def notification_mark_read_view(request, pk):
     notification = get_object_or_404(Notification, pk=pk)
 
@@ -56,7 +52,12 @@ def notification_mark_read_view(request, pk):
         return HttpResponseForbidden('Bu bildirime erişim yetkiniz yok.')
 
     notification.mark_as_read()
+    if request.POST.get('open') == '1':
+        return redirect('notifications:notification_detail', pk=notification.pk)
+
     messages.info(request, 'Bildirim okundu olarak işaretlendi.')
+    if request.POST.get('next') == 'detail':
+        return redirect('notifications:notification_detail', pk=notification.pk)
     return redirect('notifications:notification_list')
 
 

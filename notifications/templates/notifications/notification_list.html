@@ -26,10 +26,20 @@
         {% for notification in notifications %}
             <div class="list-group-item d-flex justify-content-between align-items-start notification-item {% if not notification.is_read %}notification-unread border-start border-primary border-3{% else %}notification-read{% endif %}">
                 <div class="me-3">
-                    <a href="{% url 'notifications:notification_detail' notification.pk %}"
-                       class="text-decoration-none text-body {% if not notification.is_read %}fw-medium{% else %}notification-read-text{% endif %}">
-                        {{ notification.message }}
-                    </a>
+                    {% if not notification.is_read %}
+                        <form method="post" action="{% url 'notifications:notification_mark_read' notification.pk %}" class="d-inline">
+                            {% csrf_token %}
+                            <input type="hidden" name="open" value="1">
+                            <button type="submit" class="btn btn-link p-0 border-0 text-start text-decoration-none text-body fw-medium">
+                                {{ notification.message }}
+                            </button>
+                        </form>
+                    {% else %}
+                        <a href="{% url 'notifications:notification_detail' notification.pk %}"
+                           class="text-decoration-none text-body notification-read-text">
+                            {{ notification.message }}
+                        </a>
+                    {% endif %}
                     <small class="text-muted d-block">
                         <i class="bi bi-clock me-1"></i>{{ notification.created_at|date:"d.m.Y H:i" }}
                         {% if notification.ticket %}
@@ -41,11 +51,12 @@
                 </div>
                 <div class="flex-shrink-0 d-flex gap-1">
                     {% if not notification.is_read %}
-                        <a href="{% url 'notifications:notification_mark_read' notification.pk %}"
-                           class="btn btn-sm btn-outline-secondary"
-                           title="{% trans 'Okundu işaretle' %}">
-                            <i class="bi bi-check"></i>
-                        </a>
+                        <form method="post" action="{% url 'notifications:notification_mark_read' notification.pk %}" class="d-inline">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-sm btn-outline-secondary" title="{% trans 'Okundu işaretle' %}">
+                                <i class="bi bi-check"></i>
+                            </button>
+                        </form>
                     {% else %}
                         <i class="bi bi-check-circle text-muted align-self-center ms-1"></i>
                     {% endif %}
