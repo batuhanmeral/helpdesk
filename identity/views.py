@@ -463,9 +463,25 @@ class ProfileForm(forms.ModelForm):
     class Meta:
         model = User
         fields = ['first_name', 'last_name', 'email', 'phone', 'avatar']
+        widgets = {
+            'avatar': forms.FileInput,
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Skip stored avatar validation and writes unless a new file was uploaded.
+        if self.is_bound and self.add_prefix('avatar') not in self.files:
+            self.fields.pop('avatar', None)
 
     def clean_phone(self):
         return _clean_phone_value(self.cleaned_data.get('phone'))
+
+    def save(self, commit=True):
+        user = super().save(commit=False)
+        if commit:
+            update_fields = list(self.fields) if user.pk is not None else None
+            user.save(update_fields=update_fields)
+        return user
 
 
 # Kullanıcı bilgilerini güncelleme

@@ -179,6 +179,110 @@ class ProfileUpdateTests(TestCase):
         self.assertEqual(request.user.last_name, 'Yilmaz')
         self.assertEqual(request.user.email, 'ali@example.com')
 
+    def test_profile_update_without_new_avatar_succeeds_when_stored_avatar_missing_on_disk(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            self.user.avatar.save(
+                'gone.png', SimpleUploadedFile('gone.png', _make_image_bytes('PNG')), save=True,
+            )
+            stored_name = self.user.avatar.name
+            self.user.avatar.storage.delete(stored_name)
+
+            resp = self.client.post(self.url, {
+                'first_name': 'Veli',
+                'last_name': 'Yilmaz',
+                'email': 'ali@example.com',
+                'phone': '05551112233',
+            })
+            self.assertEqual(resp.status_code, 302)
+            self.user.refresh_from_db()
+            self.assertEqual(self.user.first_name, 'Veli')
+            self.assertEqual(self.user.avatar.name, stored_name)
+
+    def test_profile_update_without_new_avatar_succeeds_with_legacy_disallowed_avatar(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            avatars_dir = Path(media_root) / 'avatars'
+            avatars_dir.mkdir(parents=True, exist_ok=True)
+            (avatars_dir / 'legacy.gif').write_bytes(_make_image_bytes('GIF'))
+            User.objects.filter(pk=self.user.pk).update(avatar='avatars/legacy.gif')
+
+            resp = self.client.post(self.url, {
+                'first_name': 'Can',
+                'last_name': 'Yilmaz',
+                'email': 'ali@example.com',
+                'phone': '05551112233',
+            })
+            self.assertEqual(resp.status_code, 302)
+            self.user.refresh_from_db()
+            self.assertEqual(self.user.first_name, 'Can')
+            self.assertEqual(self.user.avatar.name, 'avatars/legacy.gif')
+
+    def test_profile_update_ignores_crafted_avatar_clear_post(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            self.user.avatar.save(
+                'keep.png', SimpleUploadedFile('keep.png', _make_image_bytes('PNG')), save=True,
+            )
+            stored_name = self.user.avatar.name
+
+            resp = self.client.post(self.url, {
+                'first_name': 'Deniz',
+                'last_name': 'Yilmaz',
+                'email': 'ali@example.com',
+                'phone': '05551112233',
+                'avatar-clear': 'on',
+            })
+            self.assertEqual(resp.status_code, 302)
+            self.user.refresh_from_db()
+            self.assertEqual(self.user.first_name, 'Deniz')
+            self.assertEqual(self.user.avatar.name, stored_name)
+
+    def test_admin_user_update_succeeds_with_missing_or_legacy_avatar(self):
+        admin = User.objects.create_user(
+            username='avatar_admin_upd',
+            password='StrongPassword!23',
+            role=Role.ADMIN,
+        )
+        self.client.force_login(admin)
+        url = reverse('identity:user_update', kwargs={'pk': self.user.pk})
+
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            User.objects.filter(pk=self.user.pk).update(avatar='avatars/missing_file.png')
+            resp = self.client.post(url, {
+                'username': self.user.username,
+                'first_name': 'AdminEdit1',
+                'last_name': 'Yilmaz',
+                'email': 'ali@example.com',
+                'phone': '05551112233',
+                'role': Role.EMPLOYEE,
+                'department': '',
+                'is_active': 'on',
+            })
+            self.assertEqual(resp.status_code, 302)
+            self.user.refresh_from_db()
+            self.assertEqual(self.user.first_name, 'AdminEdit1')
+            self.assertEqual(self.user.avatar.name, 'avatars/missing_file.png')
+
+            avatars_dir = Path(media_root) / 'avatars'
+            avatars_dir.mkdir(parents=True, exist_ok=True)
+            (avatars_dir / 'old.gif').write_bytes(_make_image_bytes('GIF'))
+            User.objects.filter(pk=self.user.pk).update(avatar='avatars/old.gif')
+            resp2 = self.client.post(url, {
+                'username': self.user.username,
+                'first_name': 'AdminEdit2',
+                'last_name': 'Yilmaz',
+                'email': 'ali@example.com',
+                'phone': '05551112233',
+                'role': Role.EMPLOYEE,
+                'department': '',
+                'is_active': 'on',
+            })
+            self.assertEqual(resp2.status_code, 302)
+            self.user.refresh_from_db()
+            self.assertEqual(self.user.first_name, 'AdminEdit2')
+            self.assertEqual(self.user.avatar.name, 'avatars/old.gif')
+
 
 class LoginLogoutAndSecurityTests(TestCase):
     @classmethod
@@ -476,6 +580,66 @@ class ClientIpAtomicityLastAdminAndSeedTests(TestCase):
             self.assertIsNone(_client_ip(req_junk_remote))
 
             self.assertIsNone(_client_ip(None))
+
+    def test_client_ip_walks_multiple_trusted_proxies_right_to_left(self):
+        factory = RequestFactory()
+        proxies = {'10.0.0.1', '10.0.0.2', '10.0.0.3'}
+        with override_settings(TRUSTED_PROXIES=proxies):
+            req = factory.get(
+                '/',
+                REMOTE_ADDR='10.0.0.1',
+                HTTP_X_FORWARDED_FOR='198.51.100.9, 203.0.113.5, 10.0.0.3, 10.0.0.2',
+            )
+            self.assertEqual(_client_ip(req), '203.0.113.5')
+
+            # Spoofed invalid entry to the left of the first untrusted IP is never reached.
+            req_left_junk = factory.get(
+                '/',
+                REMOTE_ADDR='10.0.0.1',
+                HTTP_X_FORWARDED_FOR='not-an-ip, 203.0.113.5, 10.0.0.2',
+            )
+            self.assertEqual(_client_ip(req_left_junk), '203.0.113.5')
+
+            # Invalid entry reached while skipping trusted proxies gives None.
+            req_mid_junk = factory.get(
+                '/',
+                REMOTE_ADDR='10.0.0.1',
+                HTTP_X_FORWARDED_FOR='203.0.113.5, not-an-ip, 10.0.0.2',
+            )
+            self.assertIsNone(_client_ip(req_mid_junk))
+
+            # If all XFF entries are trusted, use the leftmost.
+            req_all_trusted = factory.get(
+                '/',
+                REMOTE_ADDR='10.0.0.1',
+                HTTP_X_FORWARDED_FOR='10.0.0.3, 10.0.0.2',
+            )
+            self.assertEqual(_client_ip(req_all_trusted), '10.0.0.3')
+
+            # Untrusted REMOTE_ADDR ignores XFF even if XFF lists trusted proxies.
+            req_untrusted_remote = factory.get(
+                '/',
+                REMOTE_ADDR='198.51.100.1',
+                HTTP_X_FORWARDED_FOR='203.0.113.5, 10.0.0.2',
+            )
+            self.assertEqual(_client_ip(req_untrusted_remote), '198.51.100.1')
+
+    def test_client_ip_compares_parsed_ipv6_addresses_not_strings(self):
+        factory = RequestFactory()
+        with override_settings(TRUSTED_PROXIES={'2001:0db8::1', '2001:db8:0:0::2'}):
+            req = factory.get(
+                '/',
+                REMOTE_ADDR='2001:DB8:0000::1',
+                HTTP_X_FORWARDED_FOR='198.51.100.7, 2001:0DB8::2',
+            )
+            self.assertEqual(_client_ip(req), '198.51.100.7')
+
+            req_all_trusted = factory.get(
+                '/',
+                REMOTE_ADDR='2001:0db8:0:0:0:0:0:1',
+                HTTP_X_FORWARDED_FOR='2001:0DB8:0::2',
+            )
+            self.assertEqual(_client_ip(req_all_trusted), '2001:db8::2')
 
     def test_admin_actions_roll_back_if_audit_log_fails(self):
         self.client.force_login(self.admin)

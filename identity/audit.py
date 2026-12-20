@@ -8,19 +8,48 @@ from .models import AuditLog
 AuditCategory = AuditLog.Category
 
 
+def _parse_ip(value):
+    if isinstance(value, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return value
+    text = (value or '').strip()
+    if not text:
+        return None
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def _trusted_proxy_ips():
+    trusted = set()
+    for entry in getattr(settings, 'TRUSTED_PROXIES', ()):
+        parsed = _parse_ip(entry)
+        if parsed is not None:
+            trusted.add(parsed)
+    return trusted
+
+
 def _client_ip(request):
     if not request:
         return None
-    remote = (request.META.get('REMOTE_ADDR') or '').strip()
-    candidate = remote
-    if remote and remote in getattr(settings, 'TRUSTED_PROXIES', ()):
-        xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
-        if xff:
-            candidate = xff.split(',')[-1].strip()
-    try:
-        return str(ipaddress.ip_address(candidate))
-    except ValueError:
+    remote_ip = _parse_ip(request.META.get('REMOTE_ADDR'))
+    if remote_ip is None:
         return None
+    trusted = _trusted_proxy_ips()
+    if remote_ip not in trusted:
+        return str(remote_ip)
+    xff = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if not xff or not xff.strip():
+        return str(remote_ip)
+    leftmost = None
+    for entry in reversed(xff.split(',')):
+        ip = _parse_ip(entry)
+        if ip is None:
+            return None
+        if ip not in trusted:
+            return str(ip)
+        leftmost = ip
+    return str(leftmost)
 
 
 def audit_log(request, category, action, target=None, actor=None,
