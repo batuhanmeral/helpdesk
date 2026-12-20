@@ -2,14 +2,17 @@ import csv
 import io
 import json
 import re
+import subprocess
+import sys
 from datetime import datetime, timezone as dt_timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import openpyxl
+from django.conf import settings
 from django.contrib.messages import get_messages
 from django.db import connection
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import translation
@@ -25,6 +28,21 @@ TZ = ZoneInfo('Europe/Istanbul')
 def dt(day, hour, minute=0):
     # 2026-01-05 Pazartesi
     return datetime(2026, 1, day, hour, minute, tzinfo=TZ)
+
+
+class ReportStartupTests(SimpleTestCase):
+    def test_loading_urls_does_not_import_document_libraries(self):
+        # Test discovery has already imported openpyxl in this process.
+        result = subprocess.run(
+            [sys.executable, '-c', (
+                'import django, sys\n'
+                'django.setup()\n'
+                'import reports.urls\n'
+                'print(sorted({"openpyxl", "weasyprint"}.intersection(sys.modules)))'
+            )],
+            cwd=settings.BASE_DIR, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), '[]')
 
 
 class ReportDashboardFrtTests(TestCase):
@@ -93,6 +111,21 @@ class ReportDashboardFrtTests(TestCase):
         self.assertEqual(context['frt_count'], 0)
         self.assertIsNone(context['frt_compliance_pct'])
 
+    def test_closed_tickets_use_the_same_sla_counts_across_dashboard_sections(self):
+        category = Category.objects.create(department=self.dept, name='Network')
+        for hour in (10, 12):
+            ticket = self.make_ticket(Priority.NORMAL, dt(5, 9), dt(5, 10))
+            Ticket.objects.filter(pk=ticket.pk).update(
+                status=Status.CLOSED, category=category, sla_due_at=dt(5, 11), closed_at=dt(5, hour),
+            )
+        context = self.dashboard()
+        for row in (context, context['departments'][0], context['top_categories'][0]):
+            self.assertEqual(row['sla_total'], 2)
+            self.assertEqual(row['sla_breach'], 1)
+            self.assertEqual(row['sla_compliance_pct'], 50.0)
+        self.assertEqual(context['personnel'][0]['sla_compliance_pct'], 50.0)
+        self.assertEqual(context['category_scorecards'][0]['total'], 2)
+
 
 class ExportLanguageTests(TestCase):
     """Export'lar dil değişince bozulmamalı.
@@ -114,11 +147,32 @@ class ExportLanguageTests(TestCase):
             )
             Ticket.objects.filter(pk=t.pk).update(status=status)
 
+    def test_csv_and_excel_share_the_same_headers_and_values(self):
+        self.client.force_login(self.admin)
+        csv_data = self.client.get(reverse('reports:export_csv')).content.decode('utf-8-sig')
+        excel_data = self.client.get(reverse('reports:export_excel')).content
+        worksheet = openpyxl.load_workbook(io.BytesIO(excel_data)).active
+        excel_rows = [
+            ['' if cell is None else str(cell) for cell in row]
+            for row in worksheet.values
+        ]
+        self.assertEqual(list(csv.reader(io.StringIO(csv_data))), excel_rows)
+
+    def test_exports_require_a_manager_or_admin(self):
+        for route in ('export_csv', 'export_excel', 'export_pdf'):
+            with self.subTest(route=route):
+                url = reverse(f'reports:{route}')
+                self.client.logout()
+                self.assertRedirects(self.client.get(url), f"{reverse('identity:login')}?next={url}")
+                self.client.force_login(self.employee)
+                self.assertEqual(self.client.get(url).status_code, 403)
+
     def test_export_rows_carry_raw_status_code(self):
-        from reports.views import _get_ticket_export_data
+        from reports.exports import ticket_export_rows
         for lang in ('tr', 'en'):
             with self.subTest(lang=lang), translation.override(lang):
-                rows = _get_ticket_export_data(self.admin, {})
+                form = ReportFilterForm(user=self.admin)
+                rows = ticket_export_rows(form.apply(Ticket.objects.all(), self.admin))
                 codes = sorted(r['status_code'] for r in rows)
                 self.assertEqual(
                     codes,
@@ -161,7 +215,7 @@ class ExportLanguageTests(TestCase):
         self.assertEqual(excel_row[1].value, "'" + payloads[0])
         self.assertEqual(excel_row[13].value, "'" + payloads[1])
 
-        from reports.views import _neutralize_formula
+        from reports.exports import _neutralize_formula
         for payload in payloads[2:]:
             with self.subTest(payload=payload):
                 self.assertEqual(_neutralize_formula(payload), "'" + payload)
@@ -293,13 +347,13 @@ class ReportSecurityAndBehaviorTests(TestCase):
             self.assertIsInstance(excel_row[idx].value, str)
             self.assertEqual(excel_row[idx].value, expected)
 
-        from reports import views as report_views
+        from reports import exports
         captured = {}
-        orig_render = report_views.render_to_string
+        orig_render = exports.render_to_string
         with (
-            patch('reports.views.timezone.now', return_value=created_utc),
+            patch('reports.exports.timezone.now', return_value=created_utc),
             patch(
-                'reports.views.render_to_string',
+                'reports.exports.render_to_string',
                 side_effect=lambda tpl, ctx, *a, **kw: (captured.update(ctx), orig_render(tpl, ctx, *a, **kw))[1],
             ),
         ):
@@ -388,11 +442,11 @@ class ReportSecurityAndBehaviorTests(TestCase):
         ws = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content)).active
         self.assertEqual(ws.max_row, 1)
 
-        from reports import views as report_views
+        from reports import exports
         captured = {}
-        orig_render = report_views.render_to_string
+        orig_render = exports.render_to_string
         with patch(
-            'reports.views.render_to_string',
+            'reports.exports.render_to_string',
             side_effect=lambda tpl, ctx, *a, **kw: (captured.update(ctx), orig_render(tpl, ctx, *a, **kw))[1],
         ):
             pdf_resp = self.client.get(reverse('reports:export_pdf'))
