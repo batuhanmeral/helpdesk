@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from unittest.mock import patch
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -8,6 +9,7 @@ from django.db import DatabaseError, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import escape
 
 from departments.models import Category, Department
 from identity.models import AuditLog, Role, User
@@ -17,6 +19,7 @@ from tickets.models import (
     Ticket, TicketActionType, TicketAttachment, TicketComment, TicketHistory, add_business_hours, business_seconds_between,
     format_duration_short,
 )
+from tickets.views import CannedResponseForm
 
 TZ = ZoneInfo('Europe/Istanbul')
 
@@ -502,6 +505,13 @@ class CannedResponseTests(TicketFactoryMixin, TestCase):
             is_active=False,
         )
 
+    def test_manager_category_labels_use_one_query(self):
+        for i in range(4):
+            Category.objects.create(department=self.dept, name=f'Category {i}')
+        form = CannedResponseForm(user=self.manager)
+        with self.assertNumQueries(1):
+            self.assertIn('Category 3', str(form['category']))
+
     def test_visible_to_scopes_by_department(self):
         visible = set(CannedResponse.objects.visible_to(self.agent))
         self.assertEqual(visible, {self.global_cr, self.dept_cr})
@@ -631,6 +641,96 @@ class TicketOperationTests(TicketFactoryMixin, TestCase):
         self.client.force_login(user)
         url = reverse('tickets:ticket_' + route, args=[ticket.pk] if ticket else [])
         return self.client.post(url, data, REMOTE_ADDR='192.0.2.1')
+
+    def test_assigned_department_is_fixed(self):
+        ticket = self.create_ticket(self.sender, self.dept, assigned_to=self.agent)
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('tickets:ticket_update', args=[ticket.pk]))
+        self.assertTrue(response.context['form'].fields['department'].disabled)
+        self.assertContains(response, 'transfer')
+        response = self.post(self.admin, 'update', ticket, **{**self.form, 'department': self.other.pk})
+        self.assertEqual(response.status_code, 302)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.department, self.dept)
+        self.assertEqual(ticket.assigned_to, self.agent)
+        self.assertEqual(ticket.subject, self.form['subject'])
+
+    def test_department_required_on_create_and_update(self):
+        ticket = self.create_ticket(self.sender, self.other)
+        for action, instance in [('create', None), ('update', ticket)]:
+            with self.subTest(action=action):
+                response = self.post(self.sender, action, instance, **{**self.form, 'department': ''})
+                self.assertContains(response, 'Bu alan zorunludur.')
+                self.assertEqual(Ticket.objects.get().department, self.other)
+                self.assertEqual(Ticket.objects.get().subject, ticket.subject)
+
+    def test_edit_legacy_assignment_and_move_unassigned_ticket(self):
+        for assignee, department in [(self.agent, None), (None, self.dept)]:
+            ticket = self.create_ticket(self.sender, assigned_to=assignee)
+            response = self.post(self.admin, 'update', ticket, **self.form)
+            self.assertEqual(response.status_code, 302)
+            ticket.refresh_from_db()
+            self.assertEqual(ticket.subject, self.form['subject'])
+            self.assertEqual(ticket.department, department)
+
+    def test_category_must_match_effective_department(self):
+        category = Category.objects.create(department=self.other, name='Hiring')
+        ticket = self.create_ticket(self.sender, self.dept)
+        legacy = self.create_ticket(self.sender, assigned_to=self.agent)
+        for instance in [None, ticket, legacy]:
+            with self.subTest(ticket=instance):
+                action = 'update' if instance else 'create'
+                response = self.post(self.admin, action, instance, **self.form, category=category.pk)
+                self.assertContains(response, 'Seçilen kategori bu departmana ait değil.')
+                self.assertEqual(Ticket.objects.count(), 2)
+                self.assertFalse(Ticket.objects.filter(category=category).exists())
+                self.assertFalse(Ticket.objects.filter(subject=self.form['subject']).exists())
+                if instance:
+                    self.assertEqual(Ticket.objects.get(pk=instance.pk).department_id, instance.department_id)
+
+    def test_kanban_assignee_after_each_drop(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        self.client.force_login(self.agent)
+        response = self.client.get(reverse('tickets:kanban'))
+        self.assertContains(response, "card.dataset.assignedId = data.assigned_to_id ?? '';")
+        for status in [Status.IN_PROGRESS, Status.RESOLVED]:
+            response = self.post(self.agent, 'change_status', ticket, status=status, resolution_note='Fixed')
+            self.assertEqual(response.json()['assigned_to_id'], self.agent.pk)
+            ticket.refresh_from_db()
+            self.assertEqual(ticket.status, status)
+        Ticket.objects.filter(pk=ticket.pk).update(status=Status.CLOSED)
+        response = self.post(self.admin, 'change_status', ticket, status=Status.OPEN)
+        self.assertIsNone(response.json()['assigned_to_id'])
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.assigned_to_id)
+
+    def test_list_keeps_filters_when_paging_and_sorting(self):
+        for _ in range(21):
+            self.create_ticket(self.sender, self.dept, reopen_count=1)
+        self.client.force_login(self.admin)
+        url = reverse('tickets:ticket_list')
+        params = dict(q='Test bileti', awaiting_response='1', date_from='2020-01-01',
+                      date_to='2099-01-01', reopened='1', sort='subject')
+        for page, target in [(1, 2), (2, 1)]:
+            response = self.client.get(url, {**params, 'page': page})
+            link = escape(urlencode({**params, 'page': target}))
+            self.assertContains(response, f'href="?{link}"', count=2)
+            for key in ['date_from', 'date_to', 'reopened']:
+                self.assertContains(response, f'<input type="hidden" name="{key}" value="{params[key]}">')
+        response = self.client.get(url, {'sla_breach': '1'})
+        self.assertContains(response, '<input type="hidden" name="sla_breach" value="1">')
+
+    def test_fixed_department_keeps_selected_category(self):
+        category = Category.objects.create(department=self.dept, name='Support')
+        manager = self.create_user('manager', Role.MANAGER, self.dept)
+        for user in [self.agent, manager]:
+            self.client.force_login(user)
+            response = self.client.get(reverse('tickets:ticket_list'), {'category': category.pk})
+            self.assertContains(response, f"deptSelect ? deptSelect.value : '{self.dept.pk}'")
+            self.assertContains(response, (
+                f'<option value="{category.pk}" data-department="{self.dept.pk}" selected>'
+                f'{self.dept.name} - {category.name}</option>'
+            ), html=True)
 
     def pdf(self):
         return SimpleUploadedFile('file.pdf', b'%PDF-1.7')
@@ -1037,3 +1137,51 @@ class TicketOperationTests(TicketFactoryMixin, TestCase):
         self.assertTrue(file.storage.exists(file.name))
         self.assertTrue(note.storage.exists(note.name))
         self.assertFalse(AuditLog.objects.exists())
+
+
+class SlaWarningTests(TicketFactoryMixin, TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = cls.create_department()
+        cls.sender = cls.create_user('sender', Role.EMPLOYEE)
+        cls.ticket = cls.create_ticket(cls.sender, cls.dept)
+        Ticket.objects.update(created_at=timezone.now() - timedelta(days=30), sla_due_at=MON(1, 15))
+
+    def test_retry_after_team_join(self):
+        call_command('notify_sla_warnings')
+        self.ticket.refresh_from_db()
+        self.assertIsNone(self.ticket.sla_warning_sent_at)
+        self.assertFalse(Notification.objects.exists())
+        agent = self.create_user('agent', Role.AGENT, self.dept)
+        call_command('notify_sla_warnings')
+        call_command('notify_sla_warnings')
+        self.ticket.refresh_from_db()
+        self.assertIsNotNone(self.ticket.sla_warning_sent_at)
+        self.assertEqual(Notification.objects.get().recipient, agent)
+
+    def test_warning_due_time_crosses_local_midnight(self):
+        self.create_user('agent', Role.AGENT, self.dept)
+        call_command('notify_sla_warnings')
+        self.assertIn('05.01.2026 01:15', Notification.objects.get().message)
+
+    def test_inactive_assignee_uses_shared_team_query(self):
+        agent = self.create_user('agent', Role.AGENT, self.dept)
+        User.objects.filter(pk=agent.pk).update(is_active=False)
+        manager = self.create_user('manager', Role.MANAGER, self.dept)
+        self.create_ticket(self.sender, self.dept)
+        self.create_ticket(self.sender, self.dept, assigned_to=agent)
+        Ticket.objects.update(created_at=self.ticket.created_at - timedelta(days=30))
+        # Savepoint, tickets, team, insert, update, release.
+        with self.assertNumQueries(6):
+            call_command('notify_sla_warnings')
+        self.assertEqual(Notification.objects.filter(recipient=manager).count(), 3)
+        self.assertFalse(Notification.objects.filter(recipient=agent).exists())
+
+    def test_warning_insert_rolls_back_if_marking_fails(self):
+        self.create_user('agent', Role.AGENT, self.dept)
+        with patch('django.db.models.query.QuerySet.update', side_effect=DatabaseError):
+            with self.assertRaises(DatabaseError):
+                call_command('notify_sla_warnings')
+        self.assertFalse(Notification.objects.exists())
+        self.ticket.refresh_from_db()
+        self.assertIsNone(self.ticket.sla_warning_sent_at)

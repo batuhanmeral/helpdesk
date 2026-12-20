@@ -353,6 +353,11 @@ class TicketCreateView(LoginRequiredMixin, CreateView):
     fields = ['subject', 'message', 'department', 'category', 'priority', 'tags']
     success_url = reverse_lazy('tickets:ticket_list')
 
+    def get_form(self, form_class=None):
+        form = super().get_form(form_class)
+        form.fields['department'].required = True
+        return form
+
     def get_initial(self):
         initial = super().get_initial()
         user = self.request.user
@@ -869,6 +874,15 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
     template_name = 'tickets/ticket_form.html'
     fields = ['subject', 'message', 'department', 'category', 'priority', 'tags']
 
+    def get_form(self, form_class=None):
+        form = super().get_form(form_class)
+        department = form.fields['department']
+        department.required = not self.object.assigned_to_id or self.object.department_id is not None
+        if self.object.assigned_to_id:
+            department.disabled = True
+            department.help_text = 'Departmanı değiştirmek için transfer işlemini kullanın.'
+        return form
+
     def get_queryset(self):
         user = self.request.user
         qs = Ticket.objects.select_related('department', 'category')
@@ -887,7 +901,7 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
 
         category = form.cleaned_data.get('category')
         department = form.cleaned_data.get('department')
-        if category and department and category.department_id != department.pk:
+        if category and (not department or category.department_id != department.pk):
             form.add_error('category', 'Seçilen kategori bu departmana ait değil.')
             return self.form_invalid(form)
 
@@ -1376,7 +1390,7 @@ def ticket_change_status_view(request, pk):
                 recipient=ticket.sender, ticket=ticket,
                 message=f'Talebiniz "{ticket.subject}" (#{ticket.pk}) işleme alındı.',
             )
-        return JsonResponse({'ok': True, 'status': ticket.status})
+        return JsonResponse({'ok': True, 'status': ticket.status, 'assigned_to_id': ticket.assigned_to_id})
 
     if target == Status.RESOLVED and ticket.status == Status.IN_PROGRESS:
         if not (user.role == Role.ADMIN or (ticket.assigned_to == user and not _departmentless_staff(user, ticket))):
@@ -1395,7 +1409,7 @@ def ticket_change_status_view(request, pk):
                     f'Lütfen onaylayın (3 gün içinde otomatik kapanır).'
                 ),
             )
-        return JsonResponse({'ok': True, 'status': ticket.status})
+        return JsonResponse({'ok': True, 'status': ticket.status, 'assigned_to_id': ticket.assigned_to_id})
 
     if target == Status.OPEN and ticket.status in (Status.CLOSED, Status.ESCALATED):
         if user.role != Role.ADMIN:
@@ -1403,7 +1417,7 @@ def ticket_change_status_view(request, pk):
         ticket.reopen()
         log_ticket_action(ticket, user, 'Bilet yeniden açıldı.',
                           request=request, action_type=TicketActionType.REOPENED)
-        return JsonResponse({'ok': True, 'status': ticket.status})
+        return JsonResponse({'ok': True, 'status': ticket.status, 'assigned_to_id': ticket.assigned_to_id})
 
     return JsonResponse({'ok': False, 'error': 'Geçersiz durum geçişi.'}, status=400)
 
@@ -1513,7 +1527,7 @@ class CannedResponseForm(forms.ModelForm):
             self.fields['department'].required = True
             self.fields['category'].queryset = Category.objects.filter(
                 department_id=user.department_id
-            ).order_by('name')
+            ).select_related('department').order_by('name')
         else:
             self.fields['category'].queryset = (
                 Category.objects

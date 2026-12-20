@@ -279,6 +279,7 @@
             }
             const oldStatus = card.dataset.status;
             card.dataset.status = newStatus;
+            card.dataset.assignedId = data.assigned_to_id ?? '';
             col.appendChild(card);
             updateCount(oldStatus, -1);
             updateCount(newStatus, +1);

@@ -32,6 +32,10 @@
 <div class="card border-0 shadow-sm mb-4">
     <div class="card-body py-3">
         <form method="get" class="row g-2 align-items-end">
+            {% if request.GET.date_from %}<input type="hidden" name="date_from" value="{{ request.GET.date_from }}">{% endif %}
+            {% if request.GET.date_to %}<input type="hidden" name="date_to" value="{{ request.GET.date_to }}">{% endif %}
+            {% if request.GET.reopened %}<input type="hidden" name="reopened" value="{{ request.GET.reopened }}">{% endif %}
+            {% if request.GET.sla_breach %}<input type="hidden" name="sla_breach" value="{{ request.GET.sla_breach }}">{% endif %}
             {# Satır 0: Serbest metin araması (konu/mesaj) #}
             <div class="col-12">
                 <label for="filter_q" class="form-label small text-muted mb-1">{% trans "Ara" %}</label>
@@ -348,7 +352,7 @@
             <ul class="pagination justify-content-center">
                 {% if page_obj.has_previous %}
                     <li class="page-item">
-                        <a class="page-link" href="?page={{ page_obj.previous_page_number }}&status={{ current_status }}&priority={{ current_priority }}&department={{ current_department }}&category={{ current_category }}&sender={{ current_sender }}&assigned_to={{ current_assigned_to }}&tag={{ current_tag }}&overdue={{ current_overdue }}&sort={{ current_sort }}">
+                        <a class="page-link" href="{% querystring page=page_obj.previous_page_number %}">
                             <i class="bi bi-chevron-left"></i>
                         </a>
                     </li>
@@ -356,13 +360,13 @@
 
                 {% for num in page_obj.paginator.page_range %}
                     <li class="page-item {% if page_obj.number == num %}active{% endif %}">
-                        <a class="page-link" href="?page={{ num }}&status={{ current_status }}&priority={{ current_priority }}&department={{ current_department }}&category={{ current_category }}&sender={{ current_sender }}&assigned_to={{ current_assigned_to }}&tag={{ current_tag }}&overdue={{ current_overdue }}&sort={{ current_sort }}">{{ num }}</a>
+                        <a class="page-link" href="{% querystring page=num %}">{{ num }}</a>
                     </li>
                 {% endfor %}
 
                 {% if page_obj.has_next %}
                     <li class="page-item">
-                        <a class="page-link" href="?page={{ page_obj.next_page_number }}&status={{ current_status }}&priority={{ current_priority }}&department={{ current_department }}&category={{ current_category }}&sender={{ current_sender }}&assigned_to={{ current_assigned_to }}&tag={{ current_tag }}&overdue={{ current_overdue }}&sort={{ current_sort }}">
+                        <a class="page-link" href="{% querystring page=page_obj.next_page_number %}">
                             <i class="bi bi-chevron-right"></i>
                         </a>
                     </li>
@@ -398,7 +402,7 @@
     // Kategori: departman seçilmeden tıklanamaz (kullanıcı talebi).
     // Sender/Assigned: departman seçildiğinde kapsamı daralır.
     function applyFilter() {
-        const deptId = deptSelect ? deptSelect.value : '';
+        const deptId = deptSelect ? deptSelect.value : '{{ user.department_id|default_if_none:"" }}';
 
         // Kategori: departman seçili değilse disabled + "Tümü"ye sıfırla
         if (categorySelect) {

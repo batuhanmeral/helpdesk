@@ -43,7 +43,7 @@
                         <select name="department"
                                 id="id_department"
                                 class="form-select {% if form.department.errors %}is-invalid{% endif %}"
-                                required>
+                                {% if form.department.field.disabled %}disabled{% else %}required{% endif %}>
                             <option value="">{% trans "Departman seçin..." %}</option>
                             {% for choice in form.department.field.queryset %}
                                 <option value="{{ choice.pk }}"
@@ -52,6 +52,9 @@
                                 </option>
                             {% endfor %}
                         </select>
+                        {% if form.department.help_text %}
+                            <div class="form-text">{{ form.department.help_text }}</div>
+                        {% endif %}
                         {% if form.department.errors %}
                             <div class="invalid-feedback">{{ form.department.errors.0 }}</div>
                         {% endif %}
