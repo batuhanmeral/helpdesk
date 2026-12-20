@@ -757,6 +757,12 @@ msgstr "Priority"
 msgid "Sıfırla"
 msgstr "Reset"
 
+msgid "Geçersiz filtre seçimi."
+msgstr "Invalid filter selection."
+
+msgid "Lütfen hatalı alanları düzeltin veya filtreleri sıfırlayın."
+msgstr "Please correct the invalid fields or reset the filters."
+
 msgid "Trend Uyarısı:"
 msgstr "Trend Alert:"
 
@@ -814,6 +820,13 @@ msgstr "%(n)s tickets past target and still unanswered"
 
 msgid "Henüz yanıtlanmış bilet yok"
 msgstr "No tickets answered yet"
+
+#, python-format
+msgid "%(n)s bilet ilk yanıt hedefini aştı."
+msgstr "%(n)s tickets exceeded the first response target."
+
+msgid "Tüm yanıtsız biletleri görüntüle"
+msgstr "View all unanswered tickets"
 
 msgid "SLA Uyumu"
 msgstr "SLA Compliance"
@@ -952,6 +965,9 @@ msgstr "Tags"
 
 msgid "Talep Sahibi"
 msgstr "Requester"
+
+msgid "Geçersiz filtre seçimi nedeniyle dışa aktarım yapılamadı."
+msgstr "Could not export due to an invalid filter selection."
 
 msgid "Erişim Engellendi"
 msgstr "Access Denied"
