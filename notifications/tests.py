@@ -6,19 +6,20 @@ from notifications.models import Notification
 
 
 class NotificationReadCsrfTests(TestCase):
-    def setUp(self):
-        self.owner = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
             username='notif_owner',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
         )
-        self.other = User.objects.create_user(
+        cls.other = User.objects.create_user(
             username='notif_other',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
         )
-        self.notification = Notification.objects.create(
-            recipient=self.owner,
+        cls.notification = Notification.objects.create(
+            recipient=cls.owner,
             message='Yeni bilet atandi.',
             is_read=False,
         )

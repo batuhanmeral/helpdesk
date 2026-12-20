@@ -44,8 +44,9 @@ def _make_image_bytes(fmt='PNG', size=(16, 16)):
 
 
 class ProfileUpdateTests(TestCase):
-    def setUp(self):
-        self.user = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
             username='emp1',
             password='StrongPassword!23',
             first_name='Ali',
@@ -54,7 +55,7 @@ class ProfileUpdateTests(TestCase):
             phone='05551112233',
             role=Role.EMPLOYEE,
         )
-        self.url = reverse('identity:profile_update')
+        cls.url = reverse('identity:profile_update')
 
     def test_profile_update_rejects_html_avatar_and_keeps_db_unchanged(self):
         self.client.force_login(self.user)
@@ -180,21 +181,22 @@ class ProfileUpdateTests(TestCase):
 
 
 class LoginLogoutAndSecurityTests(TestCase):
-    def setUp(self):
-        self.active_user = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.active_user = User.objects.create_user(
             username='active_user',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
             is_active=True,
         )
-        self.inactive_user = User.objects.create_user(
+        cls.inactive_user = User.objects.create_user(
             username='pending_user',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
             is_active=False,
         )
-        self.login_url = reverse('identity:login')
-        self.logout_url = reverse('identity:logout')
+        cls.login_url = reverse('identity:login')
+        cls.logout_url = reverse('identity:logout')
 
     # H6: Safe same-host next redirect
     def test_login_allows_same_host_next_and_blocks_external_next(self):
@@ -279,9 +281,10 @@ class LoginLogoutAndSecurityTests(TestCase):
 
 
 class RegistrationPasswordAndApprovalTests(TestCase):
-    def setUp(self):
-        self.dept = Department.objects.create(name='Bilgi Islem')
-        self.admin = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = Department.objects.create(name='Bilgi Islem')
+        cls.admin = User.objects.create_user(
             username='admin_main',
             password='StrongPassword!23',
             role=Role.ADMIN,
@@ -416,14 +419,15 @@ class RegistrationPasswordAndApprovalTests(TestCase):
 
 
 class ClientIpAtomicityLastAdminAndSeedTests(TestCase):
-    def setUp(self):
-        self.admin = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_user(
             username='sole_admin',
             password='StrongPassword!23',
             role=Role.ADMIN,
             is_active=True,
         )
-        self.employee = User.objects.create_user(
+        cls.employee = User.objects.create_user(
             username='emp_target',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
@@ -753,22 +757,23 @@ class ProductionDefaultsStaticAndSriTests(TestCase):
 
 
 class UserResolutionStatsTests(TestCase):
-    def setUp(self):
-        self.dept = Department.objects.create(name='IT')
-        self.category = Category.objects.create(name='Network', department=self.dept)
-        self.admin = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = Department.objects.create(name='IT')
+        cls.category = Category.objects.create(name='Network', department=cls.dept)
+        cls.admin = User.objects.create_user(
             username='stats_admin', password='StrongPassword!23', role=Role.ADMIN,
         )
-        self.requester = User.objects.create_user(
+        cls.requester = User.objects.create_user(
             username='stats_emp', password='StrongPassword!23', role=Role.EMPLOYEE,
         )
-        self.agent_a = User.objects.create_user(
+        cls.agent_a = User.objects.create_user(
             username='stats_agent_a', password='StrongPassword!23',
-            role=Role.AGENT, department=self.dept,
+            role=Role.AGENT, department=cls.dept,
         )
-        self.agent_b = User.objects.create_user(
+        cls.agent_b = User.objects.create_user(
             username='stats_agent_b', password='StrongPassword!23',
-            role=Role.AGENT, department=self.dept,
+            role=Role.AGENT, department=cls.dept,
         )
 
     def _create_ticket(self, subject='Issue', status=Status.CLOSED, resolution_confirmed=True):
@@ -931,8 +936,9 @@ class UserResolutionStatsTests(TestCase):
 
 
 class UserAvatarAndMediaServingTests(TestCase):
-    def setUp(self):
-        self.owner = User.objects.create_user(
+    @classmethod
+    def setUpTestData(cls):
+        cls.owner = User.objects.create_user(
             username='avatar_owner',
             password='StrongPassword!23',
             first_name='Deniz',
@@ -940,17 +946,17 @@ class UserAvatarAndMediaServingTests(TestCase):
             email='deniz@example.com',
             role=Role.EMPLOYEE,
         )
-        self.viewer = User.objects.create_user(
+        cls.viewer = User.objects.create_user(
             username='avatar_viewer',
             password='StrongPassword!23',
             role=Role.EMPLOYEE,
         )
-        self.admin = User.objects.create_user(
+        cls.admin = User.objects.create_user(
             username='avatar_admin',
             password='StrongPassword!23',
             role=Role.ADMIN,
         )
-        self.avatar_url = reverse('identity:user_avatar', kwargs={'pk': self.owner.pk})
+        cls.avatar_url = reverse('identity:user_avatar', kwargs={'pk': cls.owner.pk})
 
     def test_logged_in_user_gets_avatar_with_expected_content_type_and_headers(self):
         cases = (
@@ -1111,4 +1117,3 @@ class UserAvatarAndMediaServingTests(TestCase):
             img_resp = self.client.get(src2)
             self.assertEqual(img_resp.status_code, 200)
             self.assertEqual(b''.join(img_resp.streaming_content), second_bytes)
-
