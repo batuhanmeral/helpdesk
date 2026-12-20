@@ -1,3 +1,4 @@
+import os
 import re
 
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
@@ -8,10 +9,10 @@ from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
 from django.shortcuts import redirect, get_object_or_404
 from django.utils.http import url_has_allowed_host_and_scheme
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.views.generic import TemplateView, FormView, ListView, DetailView, CreateView, UpdateView
 from django.urls import reverse_lazy
-from django.http import HttpResponseForbidden
+from django.http import FileResponse, Http404, HttpResponseForbidden
 from django.contrib import messages
 from django import forms
 
@@ -423,9 +424,39 @@ class RegisterView(FormView):
         return super().dispatch(request, *args, **kwargs)
 
 
+_AVATAR_CONTENT_TYPES = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+}
+_AVATAR_CACHE_MAX_AGE = 300
+
+
 # Kullanıcı profil görünümü
 class ProfileView(LoginRequiredMixin, TemplateView):
     template_name = 'identity/profile.html'
+
+
+@login_required
+@require_GET
+def user_avatar_view(request, pk):
+    target_user = get_object_or_404(User, pk=pk)
+    if not target_user.avatar:
+        raise Http404
+    ext = os.path.splitext(target_user.avatar.name)[1].lower()
+    content_type = _AVATAR_CONTENT_TYPES.get(ext)
+    if content_type is None:
+        # Reject legacy uploads with non-raster extensions instead of serving them inline.
+        raise Http404
+    try:
+        file_handle = target_user.avatar.open('rb')
+    except FileNotFoundError:
+        raise Http404
+    response = FileResponse(file_handle, as_attachment=False, content_type=content_type)
+    response['X-Content-Type-Options'] = 'nosniff'
+    response['Cache-Control'] = f'private, max-age={_AVATAR_CACHE_MAX_AGE}'
+    return response
 
 
 class ProfileForm(forms.ModelForm):

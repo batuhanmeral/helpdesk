@@ -1,3 +1,5 @@
+import hashlib
+
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.db import models
@@ -87,6 +89,19 @@ class User(AbstractUser):
     @property
     def is_admin(self):
         return self.role == Role.ADMIN
+
+    @property
+    def avatar_cache_key(self):
+        if not self.avatar:
+            return ''
+        parts = [self.avatar.name]
+        try:
+            mtime = self.avatar.storage.get_modified_time(self.avatar.name)
+        except (OSError, NotImplementedError, ValueError):
+            pass
+        else:
+            parts.append(mtime.isoformat())
+        return hashlib.sha256(':'.join(parts).encode()).hexdigest()[:12]
 
 
 class AuditLog(models.Model):
