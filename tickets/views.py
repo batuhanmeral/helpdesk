@@ -7,11 +7,11 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.views.generic import ListView, CreateView, DetailView, UpdateView, DeleteView, TemplateView
 from identity.views import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from django.urls import reverse_lazy
-from django.http import HttpResponseForbidden, JsonResponse
+from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.contrib import messages
 from django.db.models import Q, Case, When, IntegerField, F
 from django.db.models.functions import Coalesce
@@ -510,19 +510,12 @@ class TicketDetailView(LoginRequiredMixin, DetailView):
     context_object_name = 'ticket'
 
     def get_queryset(self):
-        user = self.request.user
-        qs = Ticket.objects.select_related(
-            'sender', 'assigned_to', 'department', 'category',
-        ).prefetch_related('tags', 'attachments')
-
-        if user.role == Role.ADMIN:
-            return qs
-        elif user.role in (Role.AGENT, Role.MANAGER) and user.department_id:
-            return qs.filter(
-                Q(department=user.department) | Q(sender=user)
-            )
-        else:
-            return qs.filter(sender=user)
+        return (
+            Ticket.objects
+            .visible_to(self.request.user)
+            .select_related('sender', 'assigned_to', 'department', 'category')
+            .prefetch_related('tags', 'attachments')
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1272,6 +1265,42 @@ def ticket_bulk_action_view(request):
         messages.error(request, 'Geçersiz işlem.')
 
     return redirect('tickets:ticket_list')
+
+
+def _attachment_file_response(field_file, filename):
+    if not field_file:
+        raise Http404
+    try:
+        file_handle = field_file.open('rb')
+    except FileNotFoundError:
+        raise Http404
+    response = FileResponse(file_handle, as_attachment=True, filename=filename)
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+@login_required
+@require_GET
+def ticket_attachment_download_view(request, pk):
+    attachment = get_object_or_404(
+        TicketAttachment,
+        pk=pk,
+        ticket__in=Ticket.objects.visible_to(request.user),
+    )
+    return _attachment_file_response(attachment.file, attachment.filename)
+
+
+@login_required
+@require_GET
+def comment_attachment_download_view(request, pk):
+    comment = get_object_or_404(
+        TicketComment.objects.select_related('ticket'),
+        pk=pk,
+        ticket__in=Ticket.objects.visible_to(request.user),
+    )
+    if comment.is_internal and not _can_access_internal_notes(request.user, comment.ticket):
+        raise Http404
+    return _attachment_file_response(comment.attachment, comment.filename)
 
 
 # Bilet eki silme — Yükleyen, talep sahibi veya ilgili Manager/Admin

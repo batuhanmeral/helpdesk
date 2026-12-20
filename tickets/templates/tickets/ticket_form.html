@@ -143,7 +143,7 @@
                                 <ul class="list-unstyled mb-0">
                                     {% for att in object.attachments.all %}
                                         <li class="mb-1">
-                                            <a href="{{ att.file.url }}" class="text-decoration-none" target="_blank">
+                                            <a href="{% url 'tickets:ticket_attachment_download' att.pk %}" class="text-decoration-none" target="_blank">
                                                 <i class="bi bi-paperclip me-1"></i>{{ att.filename }}
                                             </a>
                                             <small class="text-muted ms-2">{{ att.uploaded_at|date:"d.m.Y" }}</small>

@@ -115,6 +115,20 @@ def format_duration_short(seconds):
     return f'{minutes} dk' if minutes else '< 1 dk'
 
 
+class TicketQuerySet(models.QuerySet):
+
+    def visible_to(self, user):
+        from identity.models import Role
+        if not getattr(user, 'is_authenticated', False):
+            return self.none()
+        if user.role == Role.ADMIN:
+            return self
+        own = models.Q(sender=user)
+        if user.role in (Role.AGENT, Role.MANAGER) and user.department_id:
+            return self.filter(own | models.Q(department_id=user.department_id))
+        return self.filter(own)
+
+
 class Ticket(models.Model):
 
     subject = models.CharField(
@@ -258,6 +272,8 @@ class Ticket(models.Model):
         related_name='tickets',
         verbose_name='Etiketler',
     )
+
+    objects = TicketQuerySet.as_manager()
 
     class Meta:
         verbose_name = 'Bilet'
@@ -663,6 +679,11 @@ class TicketComment(models.Model):
         author_name = self.author.username if self.author else 'Anonim'
         prefix = '[DAHİLİ] ' if self.is_internal else ''
         return f"#{self.ticket_id} — {prefix}{author_name}: {self.content[:50]}"
+
+    @property
+    def filename(self):
+        import os
+        return os.path.basename(self.attachment.name) if self.attachment else ''
 
 
 @receiver(post_delete, sender=TicketAttachment)

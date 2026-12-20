@@ -72,7 +72,7 @@
                             {% for att in attachments %}
                                 <li class="d-flex justify-content-between align-items-center py-1">
                                     <div>
-                                        <a href="{{ att.file.url }}" class="text-decoration-none" target="_blank">
+                                        <a href="{% url 'tickets:ticket_attachment_download' att.pk %}" class="text-decoration-none" target="_blank">
                                             <i class="bi bi-file-earmark me-1"></i>{{ att.filename }}
                                         </a>
                                         <small class="text-muted ms-2">
@@ -348,7 +348,7 @@
                                     {% endif %}
                                     {% if comment.attachment %}
                                         <div class="mt-1">
-                                            <a href="{{ comment.attachment.url }}" class="text-decoration-none text-body" target="_blank">
+                                            <a href="{% url 'tickets:comment_attachment_download' comment.pk %}" class="text-decoration-none text-body" target="_blank">
                                                 <i class="bi bi-paperclip me-1"></i>
                                                 <small>{{ comment.attachment.name|cut:"comment_attachments/" }}</small>
                                             </a>
@@ -378,7 +378,7 @@
                                     {% endif %}
                                     {% if comment.attachment %}
                                         <div class="mt-1">
-                                            <a href="{{ comment.attachment.url }}"
+                                            <a href="{% url 'tickets:comment_attachment_download' comment.pk %}"
                                                class="text-decoration-none {% if comment.author == ticket.sender %}text-body{% else %}text-white{% endif %}"
                                                target="_blank">
                                                 <i class="bi bi-paperclip me-1"></i>

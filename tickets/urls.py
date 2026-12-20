@@ -40,6 +40,10 @@ urlpatterns = [
 
     path('<int:pk>/rate/', views.ticket_rate_csat_view, name='ticket_rate_csat'),
 
+    path('attachments/<int:pk>/download/', views.ticket_attachment_download_view, name='ticket_attachment_download'),
+
+    path('comments/<int:pk>/attachment/', views.comment_attachment_download_view, name='comment_attachment_download'),
+
     path('attachments/<int:pk>/delete/', views.ticket_attachment_delete_view, name='ticket_attachment_delete'),
 
     path('canned-responses/', views.CannedResponseListView.as_view(), name='canned_response_list'),
