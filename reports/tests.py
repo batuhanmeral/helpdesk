@@ -1,12 +1,22 @@
-from datetime import datetime
+import csv
+import io
+import json
+import re
+from datetime import datetime, timezone as dt_timezone
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import openpyxl
+from django.contrib.messages import get_messages
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import translation
 
-from departments.models import Department
+from departments.models import Category, Department
 from identity.models import Role, User
+from reports.filters import ReportFilterForm
 from tickets.models import Priority, Status, Ticket
 
 TZ = ZoneInfo('Europe/Istanbul')
@@ -167,3 +177,167 @@ class ExportLanguageTests(TestCase):
             self.assertEqual(str(Status.OPEN.label), 'Açık')
             self.assertEqual(str(Priority.URGENT.label), 'Acil')
             self.assertEqual(str(Role.AGENT.label), 'Personel')
+
+
+class ReportSecurityAndBehaviorTests(TestCase):
+    """H2, B6, B7, B8 ve B11 için gerileme testleri."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = Department.objects.create(name='BT')
+        cls.other_dept = Department.objects.create(name='İK')
+        cls.admin = User.objects.create_user('admin_r', password='x', role=Role.ADMIN)
+        cls.manager = User.objects.create_user(
+            'manager_r', password='x', role=Role.MANAGER, department=cls.dept,
+        )
+        cls.employee = User.objects.create_user(
+            'emp_r', password='x', role=Role.EMPLOYEE, department=cls.dept,
+        )
+
+    def test_h2_chart_data_escapes_script_breakout_via_json_script(self):
+        payload = '</script><script>alert(1)</script>'
+        cat_payload = '</script><script>alert(2)</script>'
+        xss_dept = Department.objects.create(name=payload)
+        xss_cat = Category.objects.create(name=cat_payload, department=xss_dept)
+        Ticket.objects.create(
+            subject='Test', message='x', sender=self.employee,
+            department=xss_dept, category=xss_cat,
+        )
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('reports:dashboard'))
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode('utf-8')
+        self.assertNotIn(payload, html)
+        self.assertNotIn(cat_payload, html)
+
+        match = re.search(
+            r'<script id="report-chart-data" type="application/json">(.*?)</script>',
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        parsed = json.loads(match.group(1))
+        self.assertIn(payload, parsed['dept_names'])
+        self.assertIn(cat_payload, parsed['category_names'])
+
+    def test_b6_invalid_filter_shows_errors_and_blocks_exports(self):
+        open_t = Ticket.objects.create(
+            subject='Acik bilet', message='x', sender=self.employee, department=self.dept,
+        )
+        closed_t = Ticket.objects.create(
+            subject='Kapali bilet', message='x', sender=self.employee, department=self.dept,
+        )
+        Ticket.objects.filter(pk=open_t.pk).update(status=Status.OPEN)
+        Ticket.objects.filter(pk=closed_t.pk).update(status=Status.CLOSED)
+
+        # Gecerli filtre tek kayit dondurur.
+        self.client.force_login(self.manager)
+        ok_resp = self.client.get(reverse('reports:dashboard'), {'status': Status.OPEN})
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertFalse(ok_resp.context['filters_invalid'])
+        self.assertEqual(ok_resp.context['total_tickets'], 1)
+
+        # Gecersiz etiket secimi diger filtreleri dusurup filtresiz veri gostermemeli.
+        bad_params = {'status': Status.OPEN, 'tag': '999999'}
+        bad_resp = self.client.get(reverse('reports:dashboard'), bad_params)
+        self.assertEqual(bad_resp.status_code, 200)
+        self.assertTrue(bad_resp.context['filters_invalid'])
+        self.assertNotIn('total_tickets', bad_resp.context)
+        html = bad_resp.content.decode('utf-8')
+        self.assertIn('alert-danger', html)
+        self.assertIn('Geçersiz filtre seçimi.', html)
+        self.assertNotIn('id="tab-overview"', html)
+
+        # Formun apply() metodu da gecersiz bagli formda bos sorgu dondurmeli.
+        form = ReportFilterForm(bad_params, user=self.manager)
+        self.assertEqual(form.apply(Ticket.objects.all(), self.manager).count(), 0)
+
+        # CSV, Excel ve PDF disa aktarimlari ayni sorgu dizesiyle panele yonlendirilmeli.
+        expected_url = f"{reverse('reports:dashboard')}?status=OPEN&tag=999999"
+        for url_name in ('reports:export_csv', 'reports:export_excel', 'reports:export_pdf'):
+            with self.subTest(url_name=url_name):
+                resp = self.client.get(reverse(url_name), bad_params)
+                self.assertEqual(resp.status_code, 302)
+                self.assertEqual(resp['Location'], expected_url)
+                msgs = [m.message for m in get_messages(resp.wsgi_request)]
+                self.assertTrue(any('dışa aktarım' in m for m in msgs))
+
+    def test_b7_export_dates_use_localtime_crossing_midnight(self):
+        # 2026-01-04 22:15 UTC -> 2026-01-05 01:15 Europe/Istanbul (+03:00)
+        created_utc = datetime(2026, 1, 4, 22, 15, tzinfo=dt_timezone.utc)
+        responded_utc = datetime(2026, 1, 4, 23, 30, tzinfo=dt_timezone.utc)
+        closed_utc = datetime(2026, 1, 5, 21, 45, tzinfo=dt_timezone.utc)
+
+        ticket = Ticket.objects.create(
+            subject='Gece yarisi', message='x', sender=self.employee, department=self.dept,
+        )
+        Ticket.objects.filter(pk=ticket.pk).update(
+            created_at=created_utc,
+            first_response_at=responded_utc,
+            closed_at=closed_utc,
+            status=Status.CLOSED,
+        )
+        self.client.force_login(self.admin)
+
+        csv_text = self.client.get(reverse('reports:export_csv')).content.decode('utf-8-sig')
+        csv_row = next(r for r in csv.reader(io.StringIO(csv_text)) if r[0] == str(ticket.pk))
+        self.assertEqual(csv_row[9], '05.01.2026 01:15')
+        self.assertEqual(csv_row[10], '05.01.2026 02:30')
+        self.assertEqual(csv_row[12], '06.01.2026 00:45')
+        self.assertNotIn('04.01.2026 22:15', csv_text)
+
+        xlsx_resp = self.client.get(reverse('reports:export_excel'))
+        ws = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content)).active
+        excel_row = next(r for r in ws.iter_rows(min_row=2) if r[0].value == ticket.pk)
+        for idx, expected in ((9, '05.01.2026 01:15'), (10, '05.01.2026 02:30'), (12, '06.01.2026 00:45')):
+            self.assertIsInstance(excel_row[idx].value, str)
+            self.assertEqual(excel_row[idx].value, expected)
+
+        from reports import views as report_views
+        captured = {}
+        orig_render = report_views.render_to_string
+        with (
+            patch('reports.views.timezone.now', return_value=created_utc),
+            patch(
+                'reports.views.render_to_string',
+                side_effect=lambda tpl, ctx, *a, **kw: (captured.update(ctx), orig_render(tpl, ctx, *a, **kw))[1],
+            ),
+        ):
+            pdf_resp = self.client.get(reverse('reports:export_pdf'))
+        self.assertEqual(pdf_resp.status_code, 200)
+        self.assertEqual(captured['generated_at'], '05.01.2026 01:15')
+        pdf_row = next(r for r in captured['rows'] if r['id'] == ticket.pk)
+        self.assertEqual(pdf_row['created_at'], '05.01.2026 01:15')
+
+    def test_b8_overdue_warning_visible_without_answered_tickets_and_link_clarifies_scope(self):
+        ticket = Ticket.objects.create(
+            subject='Gecikmis', message='x', sender=self.employee,
+            department=self.dept, priority=Priority.URGENT,
+        )
+        Ticket.objects.filter(pk=ticket.pk).update(created_at=dt(5, 9), first_response_at=None)
+
+        self.client.force_login(self.manager)
+        response = self.client.get(reverse('reports:dashboard'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['frt_count'], 0)
+        self.assertEqual(response.context['frt_awaiting_breached'], 1)
+        html = response.content.decode('utf-8')
+        self.assertIn('awaiting_response=1', html)
+        self.assertIn('1 bilet ilk yanıt hedefini aştı.', html)
+        self.assertIn('Tüm yanıtsız biletleri görüntüle', html)
+
+    def test_b11_manager_category_filter_query_count_is_constant(self):
+        Category.objects.create(name='Kat 0', department=self.dept)
+        self.client.force_login(self.manager)
+
+        with CaptureQueriesContext(connection) as ctx_one:
+            resp_one = self.client.get(reverse('reports:dashboard'))
+        self.assertEqual(resp_one.status_code, 200)
+
+        for i in range(1, 11):
+            Category.objects.create(name=f'Kat {i}', department=self.dept)
+
+        with CaptureQueriesContext(connection) as ctx_many:
+            resp_many = self.client.get(reverse('reports:dashboard'))
+        self.assertEqual(resp_many.status_code, 200)
+        self.assertEqual(len(ctx_many), len(ctx_one))

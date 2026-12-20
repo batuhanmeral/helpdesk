@@ -50,9 +50,11 @@ class ReportFilterForm(forms.Form):
             self.fields['department'].queryset = Department.objects.filter(pk=user.department_id)
             self.fields['department'].initial = user.department_id
             self.fields['department'].disabled = True
-            self.fields['category'].queryset = Category.objects.filter(
-                department=user.department
-            ).order_by('name')
+            self.fields['category'].queryset = (
+                Category.objects.filter(department=user.department)
+                .select_related('department')
+                .order_by('name')
+            )
             base_users = User.objects.filter(
                 is_active=True, department=user.department
             ).order_by('first_name', 'last_name')
@@ -73,6 +75,9 @@ class ReportFilterForm(forms.Form):
             qs = qs.filter(department=user.department)
         elif user.role != Role.ADMIN:
             qs = qs.none()
+
+        if self.is_bound and not self.is_valid():
+            return qs.none()
 
         data = self.safe_cleaned()
         if data.get('date_from'):

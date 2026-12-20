@@ -5,14 +5,18 @@ import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.db.models import (
     Avg, Count, DurationField, ExpressionWrapper, F, Q,
 )
 from django.db.models.functions import TruncDay, TruncWeek, TruncMonth
 from django.http import HttpResponse, HttpResponseForbidden
+from django.shortcuts import redirect
 from django.template.loader import render_to_string
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.translation import gettext as _
 from django.views.generic import TemplateView
 
 import openpyxl
@@ -65,6 +69,11 @@ class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
         form = ReportFilterForm(self.request.GET or None, user=user)
         context['form'] = form
         context['is_admin'] = user.role == Role.ADMIN
+        filters_invalid = form.is_bound and not form.is_valid()
+        context['filters_invalid'] = filters_invalid
+        if filters_invalid:
+            context['base_query'] = ''
+            return context
 
         ticket_qs = form.apply(Ticket.objects.all(), user)
 
@@ -449,6 +458,27 @@ class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
             for r in top_senders
         ]
 
+        context['chart_data'] = {
+            'trend_labels': trend_labels,
+            'trend_opened': trend_opened,
+            'trend_closed': trend_closed,
+            'status_counts': [
+                context['open_count'],
+                context['in_progress_count'],
+                context['resolved_count'],
+                context['closed_count'],
+                context['escalated_count'],
+            ],
+            'csat_histogram': context['csat_histogram'],
+            'category_names': [c['name'] for c in context['top_categories']],
+            'category_counts': [c['ticket_count'] for c in context['top_categories']],
+            'dept_names': context['dept_names'],
+            'dept_open': context['dept_open'],
+            'dept_in_progress': context['dept_in_progress'],
+            'dept_closed': context['dept_closed'],
+            'dept_escalated': context['dept_escalated'],
+        }
+
         return context
 
 
@@ -582,8 +612,28 @@ def _detect_category_anomalies(ticket_qs, min_current=5, threshold_pct=40):
 
 
 
-def _get_ticket_export_data(user, request_get):
-    form = ReportFilterForm(request_get or None, user=user)
+def _format_local_dt(value):
+    if value is None:
+        return '—'
+    return timezone.localtime(value).strftime('%d.%m.%Y %H:%M')
+
+
+def _validate_export_filters(request):
+    form = ReportFilterForm(request.GET or None, user=request.user)
+    if form.is_bound and not form.is_valid():
+        messages.error(
+            request,
+            _('Geçersiz filtre seçimi nedeniyle dışa aktarım yapılamadı.'),
+        )
+        url = reverse('reports:dashboard')
+        query = request.GET.urlencode()
+        return None, redirect(f'{url}?{query}' if query else url)
+    return form, None
+
+
+def _get_ticket_export_data(user, request_get, form=None):
+    if form is None:
+        form = ReportFilterForm(request_get or None, user=user)
     qs = form.apply(
         Ticket.objects.select_related(
             'sender', 'assigned_to', 'department', 'category',
@@ -605,12 +655,10 @@ def _get_ticket_export_data(user, request_get):
             'tags': ', '.join([tag.name for tag in t.tags.all()]) if t.tags.all() else '—',
             'sender': (t.sender.get_full_name() or t.sender.username) if t.sender else '—',
             'assigned_to': (t.assigned_to.get_full_name() or t.assigned_to.username) if t.assigned_to else '—',
-            'created_at': t.created_at.strftime('%d.%m.%Y %H:%M'),
-            'first_response_at': (
-                t.first_response_at.strftime('%d.%m.%Y %H:%M') if t.first_response_at else '—'
-            ),
+            'created_at': _format_local_dt(t.created_at),
+            'first_response_at': _format_local_dt(t.first_response_at),
             'first_response': t.first_response_label,
-            'closed_at': t.closed_at.strftime('%d.%m.%Y %H:%M') if t.closed_at else '—',
+            'closed_at': _format_local_dt(t.closed_at),
             'resolution_note': t.resolution_note or '',
         })
     return rows
@@ -637,7 +685,10 @@ EXPORT_HEADERS = [
 def export_csv(request):
     if not _require_manager_or_admin(request.user):
         return HttpResponseForbidden('Bu rapora erişim yetkiniz bulunmamaktadır.')
-    rows = _get_ticket_export_data(request.user, request.GET)
+    form, error_response = _validate_export_filters(request)
+    if error_response is not None:
+        return error_response
+    rows = _get_ticket_export_data(request.user, request.GET, form=form)
     response = HttpResponse(content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = 'attachment; filename="bilet_raporu.csv"'
     response.write('﻿')
@@ -658,7 +709,10 @@ def export_csv(request):
 def export_excel(request):
     if not _require_manager_or_admin(request.user):
         return HttpResponseForbidden('Bu rapora erişim yetkiniz bulunmamaktadır.')
-    rows = _get_ticket_export_data(request.user, request.GET)
+    form, error_response = _validate_export_filters(request)
+    if error_response is not None:
+        return error_response
+    rows = _get_ticket_export_data(request.user, request.GET, form=form)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -702,7 +756,10 @@ def export_excel(request):
 def export_pdf(request):
     if not _require_manager_or_admin(request.user):
         return HttpResponseForbidden('Bu rapora erişim yetkiniz bulunmamaktadır.')
-    rows = _get_ticket_export_data(request.user, request.GET)
+    form, error_response = _validate_export_filters(request)
+    if error_response is not None:
+        return error_response
+    rows = _get_ticket_export_data(request.user, request.GET, form=form)
 
     total = len(rows)
     counts = Counter(r['status_code'] for r in rows)
@@ -720,7 +777,7 @@ def export_pdf(request):
         'resolved_count': resolved_count,
         'closed_count': closed_count,
         'escalated_count': escalated_count,
-        'generated_at': timezone.now().strftime('%d.%m.%Y %H:%M'),
+        'generated_at': _format_local_dt(timezone.now()),
     })
 
     response = HttpResponse(content_type='application/pdf')

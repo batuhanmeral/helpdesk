@@ -8,6 +8,7 @@
     <h1 class="h4 mb-0">
         <i class="bi bi-bar-chart-line me-2"></i>{% trans "Raporlar ve Analitik" %}
     </h1>
+    {% if not filters_invalid %}
     <div class="dropdown">
         <button class="btn btn-dark btn-sm dropdown-toggle" type="button" data-bs-toggle="dropdown">
             <i class="bi bi-download me-1"></i>{% trans "Dışa Aktar" %}
@@ -21,6 +22,7 @@
                 <i class="bi bi-file-earmark-pdf me-2"></i>PDF</a></li>
         </ul>
     </div>
+    {% endif %}
 </div>
 
 {# ── Filtre çubuğu ─────────────────────────────────────────────── #}
@@ -78,6 +80,22 @@
 </div>
 
 {# Anomali uyarıları #}
+{% if filters_invalid %}
+<div class="alert alert-danger mb-3" role="alert">
+    <strong>{% trans "Geçersiz filtre seçimi." %}</strong>
+    {% trans "Lütfen hatalı alanları düzeltin veya filtreleri sıfırlayın." %}
+    <ul class="mb-0 mt-1">
+        {% for field in form %}
+            {% for error in field.errors %}
+                <li>{{ field.label }}: {{ error }}</li>
+            {% endfor %}
+        {% endfor %}
+        {% for error in form.non_field_errors %}
+            <li>{{ error }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% else %}
 {% if anomalies %}
 <div class="alert alert-warning d-flex align-items-start gap-2 mb-3">
     <i class="bi bi-exclamation-triangle-fill mt-1"></i>
@@ -193,18 +211,21 @@
                                 </span>
                             </div>
                         {% endif %}
-                        {% if frt_awaiting_breached %}
-                            <div class="small mt-1">
-                                <a href="{% url 'tickets:ticket_list' %}?{{ base_query }}&awaiting_response=1"
-                                   class="text-danger text-decoration-none">
-                                    <i class="bi bi-exclamation-triangle me-1"></i>
-                                    {% blocktrans with n=frt_awaiting_breached %}{{ n }} bilet hedefi aştı, hâlâ yanıtsız{% endblocktrans %}
-                                    <i class="bi bi-arrow-right"></i>
-                                </a>
-                            </div>
-                        {% endif %}
                     {% else %}
                         <p class="text-muted mb-0">{% trans "Henüz yanıtlanmış bilet yok" %}</p>
+                    {% endif %}
+                    {% if frt_awaiting_breached %}
+                        <div class="small mt-2">
+                            <div class="text-danger">
+                                <i class="bi bi-exclamation-triangle me-1"></i>
+                                {% blocktrans with n=frt_awaiting_breached %}{{ n }} bilet ilk yanıt hedefini aştı.{% endblocktrans %}
+                            </div>
+                            <a href="{% url 'tickets:ticket_list' %}?{{ base_query }}&awaiting_response=1"
+                               class="text-danger text-decoration-none">
+                                {% trans "Tüm yanıtsız biletleri görüntüle" %}
+                                <i class="bi bi-arrow-right"></i>
+                            </a>
+                        </div>
                     {% endif %}
                 </div>
             </div>
@@ -641,12 +662,20 @@
 {% endif %}
 
 </div>{# /tab-content #}
+{% endif %}
 {% endblock %}
 
 {% block extra_js %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+{% if not filters_invalid %}
+{{ chart_data|json_script:"report-chart-data" }}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js"
+        integrity="sha384-zYPBGXwO4633CABX/5Spf6emCKUJCfoOkhOMYyxMsatqQZPnDblmmOewfjsIVWCM" crossorigin="anonymous"></script>
+{% endif %}
 <script>
 (function () {
+    const chartDataEl = document.getElementById('report-chart-data');
+    if (chartDataEl && typeof Chart !== 'undefined') {
+    const chartData = JSON.parse(chartDataEl.textContent);
     function isDark() { return document.documentElement.getAttribute('data-bs-theme') === 'dark'; }
     function gridColor() { return isDark() ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.08)'; }
     function textColor() { return isDark() ? '#adb5bd' : '#6c757d'; }
@@ -668,18 +697,18 @@
         charts.push(new Chart(ctx, {
             type: 'line',
             data: {
-                labels: {{ trend_labels|safe }},
+                labels: chartData.trend_labels,
                 datasets: [
                     {
                         label: 'Açılan',
-                        data: {{ trend_opened|safe }},
+                        data: chartData.trend_opened,
                         borderColor: '#0d6efd', backgroundColor: grad,
                         fill: true, tension: 0.35, borderWidth: 2.5,
                         pointRadius: 3, pointHoverRadius: 6,
                     },
                     {
                         label: 'Kapanan',
-                        data: {{ trend_closed|safe }},
+                        data: chartData.trend_closed,
                         borderColor: '#198754', backgroundColor: 'rgba(25,135,84,0.15)',
                         fill: true, tension: 0.35, borderWidth: 2.5,
                         pointRadius: 3, pointHoverRadius: 6,
@@ -706,7 +735,7 @@
             data: {
                 labels: ['Açık', 'İşlemde', 'Çözüldü', 'Kapandı', 'Eskalasyon'],
                 datasets: [{
-                    data: [{{ open_count }}, {{ in_progress_count }}, {{ resolved_count }}, {{ closed_count }}, {{ escalated_count }}],
+                    data: chartData.status_counts,
                     backgroundColor: ['#0d6efd', '#ffc107', '#0dcaf0', '#6c757d', '#dc3545'],
                     borderWidth: 0, hoverOffset: 6,
                 }]
@@ -733,7 +762,7 @@
             data: {
                 labels: ['1★','2★','3★','4★','5★'],
                 datasets: [{
-                    data: {{ csat_histogram|safe }},
+                    data: chartData.csat_histogram,
                     backgroundColor: ['#dc3545','#fd7e14','#ffc107','#20c997','#198754'],
                     borderRadius: 3,
                 }]
@@ -752,14 +781,12 @@
     // ── Kategori yoğunluk pie ──
     const catCanvas = document.getElementById('categoryChart');
     if (catCanvas) {
-        const labels = [{% for c in top_categories %}"{{ c.name|escapejs }}"{% if not forloop.last %},{% endif %}{% endfor %}];
-        const data = [{% for c in top_categories %}{{ c.ticket_count }}{% if not forloop.last %},{% endif %}{% endfor %}];
         charts.push(new Chart(catCanvas, {
             type: 'pie',
             data: {
-                labels: labels,
+                labels: chartData.category_names,
                 datasets: [{
-                    data: data,
+                    data: chartData.category_counts,
                     backgroundColor: ['#0d6efd','#6610f2','#6f42c1','#d63384','#dc3545','#fd7e14','#ffc107','#198754','#20c997','#0dcaf0'],
                     borderWidth: 0,
                 }]
@@ -776,12 +803,12 @@
         charts.push(new Chart(deptCanvas, {
             type: 'bar',
             data: {
-                labels: {{ dept_names|safe }},
+                labels: chartData.dept_names,
                 datasets: [
-                    { label: 'Açık', data: {{ dept_open|safe }}, backgroundColor: '#0d6efd', borderRadius: 3 },
-                    { label: 'İşlemde', data: {{ dept_in_progress|safe }}, backgroundColor: '#ffc107', borderRadius: 3 },
-                    { label: 'Kapandı', data: {{ dept_closed|safe }}, backgroundColor: '#6c757d', borderRadius: 3 },
-                    { label: 'Eskalasyon', data: {{ dept_escalated|safe }}, backgroundColor: '#dc3545', borderRadius: 3 },
+                    { label: 'Açık', data: chartData.dept_open, backgroundColor: '#0d6efd', borderRadius: 3 },
+                    { label: 'İşlemde', data: chartData.dept_in_progress, backgroundColor: '#ffc107', borderRadius: 3 },
+                    { label: 'Kapandı', data: chartData.dept_closed, backgroundColor: '#6c757d', borderRadius: 3 },
+                    { label: 'Eskalasyon', data: chartData.dept_escalated, backgroundColor: '#dc3545', borderRadius: 3 },
                 ]
             },
             options: {
@@ -808,6 +835,7 @@
             chart.update('none');
         });
     }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-bs-theme'] });
+    }
 
     // Form select/input'larını Bootstrap'a uygunlaştır (filtre çubuğu)
     document.querySelectorAll('.card-body form select, .card-body form input[type="date"]').forEach(el => {
