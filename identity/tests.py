@@ -1,5 +1,10 @@
 import io
+import os
+import re
+import subprocess
+import sys
 import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
@@ -11,15 +16,22 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import DatabaseError
+from django.http import HttpResponseNotFound
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from departments.models import Department
+from departments.models import Category, Department
 from identity.audit import _client_ip
 from identity.models import AuditLog, Role, User
-from identity.views import RegisterForm, UserCreateForm, profile_update_view
+from identity.views import (
+    RegisterForm,
+    UserCreateForm,
+    _build_user_resolution_stats,
+    profile_update_view,
+)
 from notifications.models import Notification
+from tickets.models import Status, Ticket, TicketActionType, TicketHistory
 
 
 def _make_image_bytes(fmt='PNG', size=(16, 16)):
@@ -600,3 +612,317 @@ class ClientIpAtomicityLastAdminAndSeedTests(TestCase):
         with self.assertRaises(CommandError):
             call_command('seed_demo')
         self.assertFalse(User.objects.filter(username='admin').exists())
+
+
+class ProductionDefaultsStaticAndSriTests(TestCase):
+    # H8: DEBUG defaults to False and enables HTTPS/cookie security when unset
+    def test_debug_defaults_to_false_and_enables_production_security_when_unset(self):
+        env = os.environ.copy()
+        env.pop('DEBUG', None)
+        env.pop('SECURE_SSL_REDIRECT', None)
+        env.pop('SECURE_HSTS_SECONDS', None)
+        env['SECRET_KEY'] = 'test-only-production-default-check'
+        pythonpath_entries = [str(settings.BASE_DIR)] + [p for p in sys.path if p]
+        env['PYTHONPATH'] = os.pathsep.join(pythonpath_entries)
+
+        code = (
+            'import json, config.settings as s; '
+            'print(json.dumps({'
+            '"DEBUG": s.DEBUG, '
+            '"SECURE_SSL_REDIRECT": getattr(s, "SECURE_SSL_REDIRECT", False), '
+            '"SESSION_COOKIE_SECURE": getattr(s, "SESSION_COOKIE_SECURE", False), '
+            '"CSRF_COOKIE_SECURE": getattr(s, "CSRF_COOKIE_SECURE", False), '
+            '"SECURE_HSTS_SECONDS": getattr(s, "SECURE_HSTS_SECONDS", 0), '
+            '"SECURE_HSTS_INCLUDE_SUBDOMAINS": getattr(s, "SECURE_HSTS_INCLUDE_SUBDOMAINS", False), '
+            '"SECURE_HSTS_PRELOAD": getattr(s, "SECURE_HSTS_PRELOAD", False)'
+            '}))'
+        )
+        # Run outside BASE_DIR so load_dotenv() cannot read a local .env file.
+        with tempfile.TemporaryDirectory() as empty_cwd:
+            result = subprocess.run(
+                [sys.executable, '-c', code],
+                cwd=empty_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        import json
+        data = json.loads(result.stdout.strip())
+        self.assertIs(data['DEBUG'], False)
+        self.assertIs(data['SECURE_SSL_REDIRECT'], True)
+        self.assertIs(data['SESSION_COOKIE_SECURE'], True)
+        self.assertIs(data['CSRF_COOKIE_SECURE'], True)
+        self.assertEqual(data['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertIs(data['SECURE_HSTS_INCLUDE_SUBDOMAINS'], True)
+        self.assertIs(data['SECURE_HSTS_PRELOAD'], True)
+
+    # WhiteNoise configuration and non-media serving
+    def test_whitenoise_middleware_order_and_storage_backend(self):
+        mw = settings.MIDDLEWARE
+        sec_idx = mw.index('django.middleware.security.SecurityMiddleware')
+        self.assertEqual(mw[sec_idx + 1], 'whitenoise.middleware.WhiteNoiseMiddleware')
+        self.assertEqual(
+            settings.STORAGES['staticfiles']['BACKEND'],
+            'whitenoise.storage.CompressedStaticFilesStorage',
+        )
+        self.assertEqual(
+            settings.STORAGES['default']['BACKEND'],
+            'django.core.files.storage.FileSystemStorage',
+        )
+        self.assertFalse(hasattr(settings, 'WHITENOISE_ROOT'))
+
+    def test_whitenoise_serves_collected_static_and_blocks_media_when_debug_false(self):
+        from whitenoise.middleware import WhiteNoiseMiddleware
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            static_root = os.path.join(tmpdir, 'staticfiles')
+            media_root = os.path.join(tmpdir, 'media')
+            os.makedirs(media_root)
+            secret_media = Path(media_root) / 'private.txt'
+            secret_media.write_text('top-secret', encoding='utf-8')
+
+            with override_settings(
+                DEBUG=False,
+                STATIC_ROOT=static_root,
+                MEDIA_ROOT=media_root,
+            ):
+                call_command('collectstatic', '--noinput', verbosity=0)
+                mw = WhiteNoiseMiddleware(get_response=lambda req: HttpResponseNotFound())
+                factory = RequestFactory()
+
+                static_req = factory.get('/static/css/style.css')
+                static_resp = mw(static_req)
+                self.assertEqual(static_resp.status_code, 200)
+                static_resp.close()
+
+                media_req = factory.get('/media/private.txt')
+                media_resp = mw(media_req)
+                self.assertEqual(media_resp.status_code, 404)
+
+    # H13: SRI attributes on all cdn.jsdelivr.net bootstrap and bootstrap-icons tags
+    def test_jsdelivr_cdn_tags_have_sha384_integrity_and_crossorigin(self):
+        expected_hashes = {
+            'https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css': (
+                'sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH'
+            ),
+            'https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css': (
+                'sha384-XGjxtQfXaH2tnPFa9x+ruJTuLE3Aa6LhHSWRr1XeTyhezb4abCG4ccI5AkVDxqC+'
+            ),
+            'https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js': (
+                'sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz'
+            ),
+        }
+        template_dirs = [
+            Path(settings.BASE_DIR) / 'templates',
+            Path(settings.BASE_DIR) / 'identity' / 'templates',
+        ]
+        tag_re = re.compile(r'<(?:link|script)\b[^>]*>', re.IGNORECASE)
+        url_re = re.compile(r'(?:href|src)="(https://[^"]+)"')
+        integrity_re = re.compile(r'integrity="([^"]+)"')
+        crossorigin_re = re.compile(r'crossorigin="([^"]+)"')
+
+        found_jsdelivr = 0
+        for root in template_dirs:
+            for html_file in sorted(root.rglob('*.html')):
+                content = html_file.read_text(encoding='utf-8')
+                for match in tag_re.finditer(content):
+                    tag = match.group(0)
+                    url_match = url_re.search(tag)
+                    if not url_match:
+                        continue
+                    url = url_match.group(1)
+                    if url.startswith('https://cdn.jsdelivr.net/'):
+                        found_jsdelivr += 1
+                        self.assertIn(url, expected_hashes, f'Unexpected jsdelivr URL in {html_file}: {url}')
+                        integ = integrity_re.search(tag)
+                        self.assertIsNotNone(integ, f'Missing integrity in {html_file}: {tag}')
+                        self.assertEqual(integ.group(1), expected_hashes[url])
+                        cross = crossorigin_re.search(tag)
+                        self.assertIsNotNone(cross, f'Missing crossorigin in {html_file}: {tag}')
+                        self.assertEqual(cross.group(1), 'anonymous')
+                    elif 'fonts.googleapis.com' in url:
+                        self.assertIsNone(
+                            integrity_re.search(tag),
+                            f'Google Fonts CSS must not have integrity in {html_file}',
+                        )
+
+        self.assertEqual(found_jsdelivr, 11)
+
+
+class UserResolutionStatsTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(name='IT')
+        self.category = Category.objects.create(name='Network', department=self.dept)
+        self.admin = User.objects.create_user(
+            username='stats_admin', password='StrongPassword!23', role=Role.ADMIN,
+        )
+        self.requester = User.objects.create_user(
+            username='stats_emp', password='StrongPassword!23', role=Role.EMPLOYEE,
+        )
+        self.agent_a = User.objects.create_user(
+            username='stats_agent_a', password='StrongPassword!23',
+            role=Role.AGENT, department=self.dept,
+        )
+        self.agent_b = User.objects.create_user(
+            username='stats_agent_b', password='StrongPassword!23',
+            role=Role.AGENT, department=self.dept,
+        )
+
+    def _create_ticket(self, subject='Issue', status=Status.CLOSED, resolution_confirmed=True):
+        return Ticket.objects.create(
+            subject=subject,
+            message='Details',
+            sender=self.requester,
+            department=self.dept,
+            category=self.category,
+            status=status,
+            resolution_confirmed=resolution_confirmed,
+        )
+
+    # M1: Agent resolves, requester confirms -> total 1, successful 1
+    def test_agent_resolves_requester_confirms(self):
+        ticket = self._create_ticket()
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.requester, action='Confirmed',
+            action_type=TicketActionType.RESOLUTION_CONFIRMED,
+        )
+
+        self.client.force_login(self.admin)
+        resp = self.client.get(reverse('identity:user_detail', kwargs={'pk': self.agent_a.pk}))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['solved_total_count'], 1)
+        self.assertEqual(resp.context['solved_success_count'], 1)
+        self.assertEqual(resp.context['solved_failure_count'], 0)
+        self.assertEqual(resp.context['solved_success_rate'], 100.0)
+
+    # M1: Reject then resolve by another agent -> agent B credited with success, agent A not successful
+    def test_reject_then_resolve_by_another_agent(self):
+        ticket = self._create_ticket()
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.agent_a, action='Resolved by A',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.requester, action='Rejected',
+            action_type=TicketActionType.RESOLUTION_REJECTED,
+        )
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.agent_b, action='Resolved by B',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.requester, action='Confirmed',
+            action_type=TicketActionType.RESOLUTION_CONFIRMED,
+        )
+
+        solved_b, _ = _build_user_resolution_stats(self.agent_b)
+        self.assertEqual(len(solved_b), 1)
+        self.assertTrue(solved_b[0]['is_success'])
+
+        solved_a, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(len(solved_a), 1)
+        self.assertFalse(solved_a[0]['is_success'])
+
+    # M1: Auto close credits the resolving agent
+    def test_auto_close_credits_resolving_agent(self):
+        ticket = self._create_ticket()
+        TicketHistory.objects.create(
+            ticket=ticket, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=ticket, actor=None, action='Auto closed',
+            action_type=TicketActionType.AUTO_CLOSED,
+        )
+
+        solved, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(len(solved), 1)
+        self.assertTrue(solved[0]['is_success'])
+
+    # M1: Escalation or reopen after resolution marks it unsuccessful
+    def test_escalation_and_reopen_mark_resolution_unsuccessful(self):
+        t_esc = self._create_ticket(subject='Escalated', status=Status.ESCALATED, resolution_confirmed=False)
+        TicketHistory.objects.create(
+            ticket=t_esc, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=t_esc, actor=self.requester, action='Escalated',
+            action_type=TicketActionType.ESCALATED,
+        )
+
+        t_reopen = self._create_ticket(subject='Reopened', status=Status.IN_PROGRESS, resolution_confirmed=None)
+        TicketHistory.objects.create(
+            ticket=t_reopen, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=t_reopen, actor=self.requester, action='Confirmed',
+            action_type=TicketActionType.RESOLUTION_CONFIRMED,
+        )
+        TicketHistory.objects.create(
+            ticket=t_reopen, actor=self.admin, action='Reopened',
+            action_type=TicketActionType.REOPENED,
+        )
+
+        solved, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(len(solved), 2)
+        self.assertTrue(all(not entry['is_success'] for entry in solved))
+
+    # M1: Legacy CLOSED-only tickets and RESOLVED followed by CLOSED
+    def test_legacy_closed_events_keep_counting(self):
+        legacy_only = self._create_ticket(subject='Legacy Only')
+        TicketHistory.objects.create(
+            ticket=legacy_only, actor=self.agent_a, action='Closed',
+            action_type=TicketActionType.CLOSED,
+        )
+
+        resolved_then_closed = self._create_ticket(subject='Resolved then closed')
+        TicketHistory.objects.create(
+            ticket=resolved_then_closed, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+        TicketHistory.objects.create(
+            ticket=resolved_then_closed, actor=self.admin, action='Closed',
+            action_type=TicketActionType.CLOSED,
+        )
+
+        solved, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(len(solved), 2)
+        self.assertTrue(all(entry['is_success'] for entry in solved))
+
+    # M1: Pending RESOLVED without follow-up is not counted as failed
+    def test_pending_resolved_ticket_not_counted_as_failure(self):
+        pending = self._create_ticket(
+            subject='Pending confirmation', status=Status.RESOLVED, resolution_confirmed=None,
+        )
+        TicketHistory.objects.create(
+            ticket=pending, actor=self.agent_a, action='Resolved',
+            action_type=TicketActionType.RESOLVED,
+        )
+
+        solved, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(solved, [])
+
+    # M1: Constant number of queries regardless of ticket count
+    def test_resolution_stats_query_count_is_constant(self):
+        for i in range(5):
+            ticket = self._create_ticket(subject=f'Batch {i}')
+            TicketHistory.objects.create(
+                ticket=ticket, actor=self.agent_a, action='Resolved',
+                action_type=TicketActionType.RESOLVED,
+            )
+            TicketHistory.objects.create(
+                ticket=ticket, actor=self.requester, action='Confirmed',
+                action_type=TicketActionType.RESOLUTION_CONFIRMED,
+            )
+
+        with self.assertNumQueries(3):
+            solved, _ = _build_user_resolution_stats(self.agent_a)
+        self.assertEqual(len(solved), 5)
+        self.assertTrue(all(entry['is_success'] for entry in solved))

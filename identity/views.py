@@ -15,64 +15,142 @@ from django.http import HttpResponseForbidden
 from django.contrib import messages
 from django import forms
 
-from django.db.models import Case, IntegerField, Max, Q, When
+from django.db.models import Case, IntegerField, Q, When
 
 from .models import User, Role
 from .audit import audit_log, AuditCategory
 from departments.models import Department
 from notifications.models import Notification
-from tickets.models import Ticket, TicketHistory, TicketActionType
+from tickets.models import Status, Ticket, TicketHistory, TicketActionType
+
+
+_RESOLUTION_CONFIRM_ACTIONS = frozenset({
+    TicketActionType.RESOLUTION_CONFIRMED,
+    TicketActionType.AUTO_CLOSED,
+    TicketActionType.CLOSED,
+})
+_RESOLUTION_FAILURE_ACTIONS = frozenset({
+    TicketActionType.RESOLUTION_REJECTED,
+    TicketActionType.ESCALATED,
+    TicketActionType.REOPENED,
+})
+_RESOLUTION_RELEVANT_ACTIONS = (
+    TicketActionType.RESOLVED,
+    TicketActionType.CLOSED,
+    TicketActionType.RESOLUTION_CONFIRMED,
+    TicketActionType.AUTO_CLOSED,
+    TicketActionType.RESOLUTION_REJECTED,
+    TicketActionType.ESCALATED,
+    TicketActionType.REOPENED,
+)
 
 
 def _build_user_resolution_stats(profile_user):
-    close_events = (
-        TicketHistory.objects
-        .filter(actor=profile_user, action_type=TicketActionType.CLOSED)
-        .values('ticket_id')
-        .annotate(latest_close=Max('created_at'))
-    )
-    close_map = {e['ticket_id']: e['latest_close'] for e in close_events}
-
-    if not close_map:
-        return [], []
-
-    ticket_ids = list(close_map.keys())
-    latest_close_all = (
-        TicketHistory.objects
-        .filter(ticket_id__in=ticket_ids, action_type=TicketActionType.CLOSED)
-        .values('ticket_id')
-        .annotate(latest_close=Max('created_at'))
-    )
-    latest_close_map = {e['ticket_id']: e['latest_close'] for e in latest_close_all}
-
-    tickets = (
-        Ticket.objects
-        .filter(pk__in=ticket_ids)
-        .select_related('category', 'department', 'sender')
-    )
-
-    reopen_events = (
+    candidate_ticket_ids = list(
         TicketHistory.objects
         .filter(
-            ticket_id__in=ticket_ids,
-            action_type__in=[TicketActionType.REOPENED, TicketActionType.RESOLUTION_REJECTED],
+            actor=profile_user,
+            action_type__in=(TicketActionType.RESOLVED, TicketActionType.CLOSED),
         )
-        .values('ticket_id', 'created_at')
+        .values_list('ticket_id', flat=True)
+        .distinct()
     )
-    reopen_map = {}
-    for r in reopen_events:
-        reopen_map.setdefault(r['ticket_id'], []).append(r['created_at'])
+    if not candidate_ticket_ids:
+        return [], []
+
+    history_rows = (
+        TicketHistory.objects
+        .filter(
+            ticket_id__in=candidate_ticket_ids,
+            action_type__in=_RESOLUTION_RELEVANT_ACTIONS,
+        )
+        .order_by('ticket_id', 'created_at', 'pk')
+        .values('ticket_id', 'actor_id', 'action_type', 'created_at')
+    )
+    events_by_ticket = {}
+    for row in history_rows:
+        events_by_ticket.setdefault(row['ticket_id'], []).append(row)
+
+    tickets_by_id = (
+        Ticket.objects
+        .filter(pk__in=candidate_ticket_ids)
+        .select_related('category', 'department', 'sender')
+        .in_bulk()
+    )
 
     solved_list = []
-    for t in tickets:
-        latest_close = close_map[t.pk]
-        is_latest_closer = latest_close == latest_close_map.get(t.pk)
-        was_reopened = any(rt > latest_close for rt in reopen_map.get(t.pk, []))
-        is_approved = t.resolution_confirmed is True
+    for ticket_id, events in events_by_ticket.items():
+        ticket = tickets_by_id.get(ticket_id)
+        if ticket is None:
+            continue
+
+        last_resolved_idx = None
+        user_resolved_idx = None
+        last_closed_idx = None
+        user_closed_idx = None
+        for idx, ev in enumerate(events):
+            action = ev['action_type']
+            if action == TicketActionType.RESOLVED:
+                last_resolved_idx = idx
+                if ev['actor_id'] == profile_user.pk:
+                    user_resolved_idx = idx
+            elif action == TicketActionType.CLOSED:
+                last_closed_idx = idx
+                if ev['actor_id'] == profile_user.pk:
+                    user_closed_idx = idx
+
+        if last_resolved_idx is not None:
+            user_idx = user_resolved_idx if user_resolved_idx is not None else user_closed_idx
+            if user_idx is None:
+                continue
+            is_last_resolver = user_resolved_idx == last_resolved_idx
+            after = events[user_idx + 1:]
+            has_failure = any(e['action_type'] in _RESOLUTION_FAILURE_ACTIONS for e in after)
+            confirm_events = [e for e in after if e['action_type'] in _RESOLUTION_CONFIRM_ACTIONS]
+
+            if is_last_resolver:
+                if has_failure:
+                    is_success = False
+                    event_time = events[user_idx]['created_at']
+                elif confirm_events:
+                    is_success = True
+                    event_time = confirm_events[-1]['created_at']
+                else:
+                    # Awaiting requester confirmation; do not mark as failed.
+                    continue
+            else:
+                is_success = False
+                event_time = events[user_idx]['created_at']
+        else:
+            # Legacy tickets that only have CLOSED events keep counting for their actor.
+            if user_closed_idx is None:
+                continue
+            is_last_closer = user_closed_idx == last_closed_idx
+            after = events[user_closed_idx + 1:]
+            has_failure = any(e['action_type'] in _RESOLUTION_FAILURE_ACTIONS for e in after)
+            confirm_events = [e for e in after if e['action_type'] in _RESOLUTION_CONFIRM_ACTIONS]
+
+            if is_last_closer:
+                if has_failure or ticket.resolution_confirmed is False:
+                    is_success = False
+                    event_time = events[user_closed_idx]['created_at']
+                elif confirm_events or ticket.status == Status.CLOSED:
+                    is_success = True
+                    event_time = (
+                        confirm_events[-1]['created_at']
+                        if confirm_events
+                        else events[user_closed_idx]['created_at']
+                    )
+                else:
+                    continue
+            else:
+                is_success = False
+                event_time = events[user_closed_idx]['created_at']
+
         solved_list.append({
-            'ticket': t,
-            'closed_at': latest_close,
-            'is_success': (is_latest_closer and is_approved and not was_reopened),
+            'ticket': ticket,
+            'closed_at': event_time,
+            'is_success': is_success,
         })
     solved_list.sort(key=lambda x: x['closed_at'], reverse=True)
 
