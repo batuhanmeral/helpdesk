@@ -35,11 +35,11 @@ Dispatch is a Django help-desk platform that takes an internal support request f
 
 | App | Responsibility |
 | --- | --- |
-| `identity` | User model, authentication, roles, audit logging |
+| `identity` | Accounts, registration limits, authentication, permissions and audit logging |
 | `departments` | Departments, categories, auto-assignment config |
-| `tickets` | Ticket lifecycle, SLAs, first response, assignment, comments, internal notes, canned responses, attachments, history |
+| `tickets` | Ticket lifecycle, assignment, business hours, SLA deadlines, resolution history, comments, attachments and canned responses |
 | `notifications` | In-app notifications and the unread-count badge |
-| `reports` | Dashboard metrics and CSV / Excel / PDF exports |
+| `reports` | Report filters, dashboard metrics and CSV, Excel and PDF exports |
 | `config` | Project settings, URLs, role-based landing dashboard |
 
 ## Installation
@@ -47,6 +47,7 @@ Dispatch is a Django help-desk platform that takes an internal support request f
 **With Docker** (app + PostgreSQL 17, migrations run on boot, served on `127.0.0.1:8000`):
 
 ```bash
+cp .env.example .env              # set SECRET_KEY, DB_* and DEBUG=True in .env for local HTTP
 docker compose up -d --build
 ```
 
@@ -57,7 +58,7 @@ git clone https://github.com/batuhanmeral/helpdesk.git
 cd helpdesk
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env              # fill in SECRET_KEY, ALLOWED_HOSTS, DB_* (sets DEBUG=True for dev)
+cp .env.example .env              # set SECRET_KEY, ALLOWED_HOSTS, DB_* and DEBUG=True in .env for local HTTP
 python manage.py migrate && python manage.py createsuperuser
 python manage.py seed_demo        # optional demo data, requires DEBUG=True (admin / admin123)
 python manage.py runserver        # http://localhost:8000
@@ -78,19 +79,25 @@ python manage.py runserver        # http://localhost:8000
 The suite uses Django's test runner against PostgreSQL. Django creates and drops a throwaway `test_<DB_NAME>` database, so the `DB_*` user in `.env` needs permission to create databases. Because `DEBUG` defaults to `False` (which turns on HTTPS redirect), pass `DEBUG=True` when running tests without `.env` or when `.env` sets `DEBUG=False`.
 
 ```bash
-DEBUG=True python manage.py test                 # whole suite
-DEBUG=True python manage.py test tickets         # one app
+DEBUG=True python manage.py test                                   # whole suite
+DEBUG=True python manage.py test tickets                           # one app
+DEBUG=True python manage.py test identity.tests.test_registration  # one module
 ```
+
+Run tests from the source checkout. The Docker image excludes test files.
 
 | Area | Covered |
 | --- | --- |
+| `identity` | Registration limits, login lockout, sessions, password resets, profile updates, avatars and admin actions |
+| `departments` | Department and category permissions, membership and role changes |
+| `notifications` | Ownership and read status |
 | `tickets` | Business-hours SLA math, SLA due dates, auto-assignment, lifecycle transitions, first-response stamping, internal-note visibility, canned responses |
 | `reports` | First-response metrics on the dashboard, export data and PDF summaries in both TR and EN, spreadsheet-formula neutralization in CSV/Excel exports |
 
 ## CI and security
 
 - [CI](.github/workflows/ci.yml): Ruff, Django system and deploy checks, a missing-migration check and the full test suite on Python 3.13 + PostgreSQL 17.
-- [Security](.github/workflows/security.yml): Semgrep, zizmor, gitleaks, Trivy (dependencies, Dockerfile, image), dependency review and a ZAP baseline scan.
+- [Security](.github/workflows/security.yml): Semgrep, zizmor, gitleaks, Trivy (dependencies, Dockerfile, image) and a ZAP baseline scan.
 - [Release](.github/workflows/release.yml): images for `vX.Y.Z` tags are pushed to `ghcr.io/batuhanmeral/helpdesk` by digest, with provenance attestation and a Cosign signature.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
