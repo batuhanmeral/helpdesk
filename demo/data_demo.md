@@ -1,8 +1,8 @@
 # Demo Data (seed_demo)
 
 Bu dosya, `seed_demo` komutunun olusturdugu demo verileri ozetler. Komut dosyasi
-`.docs/commands/seed_demo.py` altinda tutulur; `manage.py seed_demo` ile calistirmak icin
-kurulu bir app'in `management/commands/` klasorune (or. `identity/management/commands/`) konmalidir.
+`identity/management/commands/seed_demo.py` altinda tutulur ve `DEBUG=True` iken
+dogrudan `python manage.py seed_demo` ile calistirilir.
 Yasam dongusu durumlari (OPEN / IN_PROGRESS / RESOLVED / CLOSED / ESCALATED), CSAT, reopen
 sayaci ve SLA metriklerini doldurmak icin yeterince zengin veri uretir.
 Not: Asil degerler Turkce karakterler icerir; bu dokumanda ASCII transliterasyon kullanildi.
