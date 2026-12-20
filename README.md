@@ -13,7 +13,7 @@ Dispatch is a Django help-desk platform that takes an internal support request f
 - **Security hardening** — brute-force lockout (django-axes), uploads validated by extension, size, and real content, CSRF on every form, and auto-enabled HTTPS redirect, HSTS, and `Secure`/`HttpOnly` cookies in production.
 - **Business-hours SLAs** — due dates from working hours (Mon–Fri, 09:00–18:00) per priority (Urgent 4h / High 24h / Normal 72h / Low 168h), with overdue tracking and early warnings.
 - **First-response tracking (FRT)** — stamped the moment an agent first replies, measured in *business* hours against a per-priority target (Urgent 1h / High 4h / Normal 8h / Low 24h), with average, target compliance, and still-unanswered counts on the dashboard.
-- **Internal notes** — agents discuss a ticket in-thread without the requester ever seeing it; filtered out server-side, never counted as a first response, never sent to the requester.
+- **Internal notes** — agents discuss a ticket in-thread without the requester ever seeing it (even when the requester is an admin); filtered out server-side, never counted as a first response, never sent to the requester.
 - **Canned responses** — reusable reply templates, global or per department, with placeholders (`{{talep_sahibi}}`, `{{bilet_kodu}}`, …) filled in from the ticket, and usage counted per template.
 - **Collaboration** — threaded comments, file attachments, color-coded tags, and a full per-ticket audit trail.
 - **In-app notifications** — live unread badge with alerts for assignments, status changes, and SLA warnings.
@@ -24,12 +24,12 @@ Dispatch is a Django help-desk platform that takes an internal support request f
 
 | Layer | Technologies |
 | --- | --- |
-| **Backend** | Python 3.13, Django 6.0 |
+| **Backend** | Python 3.13, Django 6.1 |
 | **Frontend** | Server-rendered templates, vanilla JS, custom CSS (light/dark) |
 | **Database** | PostgreSQL 17 (`psycopg2`) |
 | **Security** | django-axes (brute-force lockout), Django password validators, hardened upload validation, HSTS / secure cookies |
 | **Documents** | WeasyPrint (PDF), openpyxl (Excel), Pillow (images) |
-| **DevOps** | Gunicorn, Docker, Docker Compose, gettext (i18n) |
+| **DevOps** | Gunicorn, WhiteNoise (static files), Docker, Docker Compose, gettext (i18n) |
 
 ## Project Structure
 
@@ -57,19 +57,29 @@ git clone https://github.com/batuhanmeral/helpdesk.git
 cd helpdesk
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env              # fill in SECRET_KEY, ALLOWED_HOSTS, DB_*
+cp .env.example .env              # fill in SECRET_KEY, ALLOWED_HOSTS, DB_* (sets DEBUG=True for dev)
 python manage.py migrate && python manage.py createsuperuser
-python manage.py seed_demo        # optional demo data — admin / admin123
+python manage.py seed_demo        # optional demo data, requires DEBUG=True (admin / admin123)
 python manage.py runserver        # http://localhost:8000
+```
+
+`DEBUG` defaults to `False` when unset (enabling HTTPS redirect, HSTS, and secure cookies, and serving collected static assets via WhiteNoise). Set `TRUSTED_PROXIES` to a comma-separated list of reverse proxy IPs if the app sits behind a proxy so audit logs record the real client IP from `X-Forwarded-For`; leave it empty otherwise.
+
+**Scheduled tasks**
+
+`auto_close_resolved` and `notify_sla_warnings` do not run automatically inside the web container. Schedule both commands to run hourly from an external scheduler such as cron or a systemd timer (both accept `--dry-run`). Example crontab entry for Docker Compose:
+
+```cron
+0 * * * * cd /path/to/helpdesk && docker compose exec -T web python manage.py auto_close_resolved && docker compose exec -T web python manage.py notify_sla_warnings
 ```
 
 ## Testing
 
-The suite uses Django's test runner against PostgreSQL. Django creates and drops a throwaway `test_<DB_NAME>` database, so the `DB_*` user in `.env` needs permission to create databases.
+The suite uses Django's test runner against PostgreSQL. Django creates and drops a throwaway `test_<DB_NAME>` database, so the `DB_*` user in `.env` needs permission to create databases. Because `DEBUG` defaults to `False` (which turns on HTTPS redirect), pass `DEBUG=True` when running tests without `.env` or when `.env` sets `DEBUG=False`.
 
 ```bash
-python manage.py test                 # whole suite
-python manage.py test tickets         # one app
+DEBUG=True python manage.py test                 # whole suite
+DEBUG=True python manage.py test tickets         # one app
 ```
 
 | Area | Covered |
