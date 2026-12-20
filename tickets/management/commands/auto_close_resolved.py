@@ -34,7 +34,7 @@ class Command(BaseCommand):
             status=Status.RESOLVED,
             resolved_at__isnull=False,
             resolved_at__lte=cutoff,
-        ).select_related('sender', 'department')
+        ).select_related('sender', 'department').order_by('pk')
 
         total = qs.count()
         self.stdout.write(f'Auto-close adayı: {total} bilet (cutoff={cutoff.isoformat()})')

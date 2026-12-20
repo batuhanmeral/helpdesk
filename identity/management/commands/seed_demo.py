@@ -25,9 +25,10 @@ from django.db import transaction
 from django.utils import timezone
 
 from departments.models import Department, Category
+from tickets.business_hours import add_business_hours
 from tickets.models import (
     Ticket, Status, Priority, Tag, TicketComment, TicketHistory,
-    TicketActionType, SLA_HOURS, CannedResponse, add_business_hours,
+    TicketActionType, SLA_HOURS, CannedResponse,
 )
 from notifications.models import Notification
 from identity.models import Role, AuditLog

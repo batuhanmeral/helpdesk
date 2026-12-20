@@ -1,4 +1,4 @@
-from datetime import time, timedelta
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import models, transaction
@@ -8,6 +8,7 @@ from django.dispatch import receiver
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
+from .business_hours import add_business_hours, business_seconds_between, format_duration_short
 from .validators import validate_file_extension, validate_file_size, validate_file_content
 
 
@@ -47,73 +48,6 @@ FIRST_RESPONSE_SLA_HOURS = {
     Priority.NORMAL: 8,
     Priority.LOW: 24,
 }
-
-WORK_DAY_START = time(9, 0)
-WORK_DAY_END = time(18, 0)
-WORK_DAYS = frozenset({0, 1, 2, 3, 4})
-
-
-def _next_work_day_start(dt):
-    nxt = (dt + timedelta(days=1)).replace(
-        hour=WORK_DAY_START.hour, minute=WORK_DAY_START.minute, second=0, microsecond=0
-    )
-    return nxt
-
-
-def add_business_hours(start, hours):
-    remaining = timedelta(hours=hours)
-    cur = timezone.localtime(start)
-    while remaining > timedelta(0):
-        if cur.weekday() not in WORK_DAYS:
-            cur = _next_work_day_start(cur)
-            continue
-        day_start = cur.replace(hour=WORK_DAY_START.hour, minute=WORK_DAY_START.minute, second=0, microsecond=0)
-        day_end = cur.replace(hour=WORK_DAY_END.hour, minute=WORK_DAY_END.minute, second=0, microsecond=0)
-        if cur < day_start:
-            cur = day_start
-        if cur >= day_end:
-            cur = _next_work_day_start(cur)
-            continue
-        available = day_end - cur
-        if remaining <= available:
-            return cur + remaining
-        remaining -= available
-        cur = _next_work_day_start(cur)
-    return cur
-
-
-def business_seconds_between(start, end):
-    start = timezone.localtime(start)
-    end = timezone.localtime(end)
-    if end <= start:
-        return 0
-    total = 0.0
-    cur = start
-    while cur < end:
-        if cur.weekday() in WORK_DAYS:
-            day_start = cur.replace(hour=WORK_DAY_START.hour, minute=WORK_DAY_START.minute, second=0, microsecond=0)
-            day_end = cur.replace(hour=WORK_DAY_END.hour, minute=WORK_DAY_END.minute, second=0, microsecond=0)
-            seg_start = max(cur, day_start)
-            seg_end = min(end, day_end)
-            if seg_end > seg_start:
-                total += (seg_end - seg_start).total_seconds()
-        cur = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return total
-
-
-def format_duration_short(seconds):
-    secs = int(seconds or 0)
-    if secs <= 0:
-        return '—'
-    days, rem = divmod(secs, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes = rem // 60
-    if days:
-        return f'{days} gün {hours} saat' if hours else f'{days} gün'
-    if hours:
-        return f'{hours} saat {minutes} dk' if minutes else f'{hours} saat'
-    return f'{minutes} dk' if minutes else '< 1 dk'
-
 
 class TicketQuerySet(models.QuerySet):
 
@@ -297,12 +231,16 @@ class Ticket(models.Model):
         return f"[{self.get_status_display()}] {self.subject} ({self.code})"
 
     def save(self, *args, **kwargs):
-        anchor = self.created_at or timezone.now()
-        hours = SLA_HOURS.get(self.priority, SLA_HOURS[Priority.NORMAL])
-        self.sla_due_at = add_business_hours(anchor, hours)
         update_fields = kwargs.get('update_fields')
-        if update_fields is not None and 'priority' in set(update_fields):
-            kwargs['update_fields'] = list(set(update_fields) | {'sla_due_at'})
+        if update_fields is not None:
+            update_fields = set(update_fields)
+            kwargs['update_fields'] = list(update_fields)
+        if update_fields is None or 'priority' in update_fields or 'sla_due_at' in update_fields:
+            anchor = self.created_at or timezone.now()
+            hours = SLA_HOURS.get(self.priority, SLA_HOURS[Priority.NORMAL])
+            self.sla_due_at = add_business_hours(anchor, hours)
+            if update_fields is not None:
+                kwargs['update_fields'] = list(update_fields | {'sla_due_at', 'updated_at'})
         super().save(*args, **kwargs)
 
     @property

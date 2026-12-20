@@ -42,7 +42,7 @@ class Command(BaseCommand):
             sla_warning_sent_at__isnull=True,
         ).exclude(
             status__in=[Status.RESOLVED, Status.CLOSED, Status.ESCALATED],
-        ).select_related('assigned_to', 'department', 'sender')
+        ).select_related('assigned_to', 'department', 'sender').order_by('pk')
 
         if not dry_run:
             qs = qs.select_for_update(of=('self',))

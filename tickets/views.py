@@ -9,15 +9,16 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 from django.views.generic import ListView, CreateView, DetailView, UpdateView, DeleteView, TemplateView
-from identity.views import AdminRequiredMixin, ManagerOrAdminRequiredMixin
+from identity.permissions import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from django.urls import reverse_lazy
-from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
+from django.http import FileResponse, Http404, HttpResponseForbidden, HttpResponseRedirect, JsonResponse
 from django.contrib import messages
 from django.db.models import Q, Case, When, IntegerField, F
 from django.db.models.functions import Coalesce
 
+from .business_hours import add_business_hours
 from .models import (
-    Ticket, Status, Priority, TicketHistory, TicketActionType, TicketComment,
+    SLA_HOURS, Ticket, Status, Priority, TicketHistory, TicketActionType, TicketComment,
     TicketAttachment, Tag, CannedResponse,
 )
 from notifications.models import Notification
@@ -862,6 +863,22 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
     template_name = 'tickets/ticket_form.html'
     fields = ['subject', 'message', 'department', 'category', 'priority', 'tags']
 
+    def post(self, request, *args, **kwargs):
+        denied = False
+        with transaction.atomic():
+            try:
+                return super().post(request, *args, **kwargs)
+            except Http404:
+                denied = True
+        if denied:
+            raise Http404
+
+    def get_object(self, queryset=None):
+        obj = super().get_object(queryset)
+        self._locked_priority = obj.priority
+        self._locked_sla_due_at = obj.sla_due_at
+        return obj
+
     def get_form(self, form_class=None):
         form = super().get_form(form_class)
         department = form.fields['department']
@@ -873,7 +890,10 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Ticket.objects.select_related('department', 'category')
+        qs = Ticket.objects
+        if self.request.method in ('POST', 'PUT'):
+            qs = qs.select_for_update(of=('self',))
+        qs = qs.select_related('department', 'category')
 
         if user.role == Role.ADMIN:
             return qs
@@ -882,7 +902,6 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
     def get_success_url(self):
         return reverse_lazy('tickets:ticket_detail', kwargs={'pk': self.object.pk})
 
-    @transaction.atomic
     def form_valid(self, form):
         if not _validate_ticket_attachments(self.request):
             return self.form_invalid(form)
@@ -893,12 +912,24 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
             form.add_error('category', 'Seçilen kategori bu departmana ait değil.')
             return self.form_invalid(form)
 
-        response = super().form_valid(form)
+        update_fields = ['subject', 'message', 'category', 'updated_at']
+        if not form.fields['department'].disabled:
+            update_fields.append('department')
+        if (
+            form.cleaned_data['priority'] != self._locked_priority
+            or self._locked_sla_due_at is None
+        ):
+            update_fields.extend(['priority', 'sla_due_at'])
+
+        self.object = form.save(commit=False)
+        self.object.save(update_fields=update_fields)
+        form.save_m2m()
+
         _save_ticket_attachments(self.request, self.object)
         log_ticket_action(self.object, self.request.user, 'Bilet güncellendi.',
                           request=self.request, action_type=TicketActionType.UPDATED)
         messages.success(self.request, f'{self.object.code} başarıyla güncellendi.')
-        return response
+        return HttpResponseRedirect(self.get_success_url())
 
 
 # Bilet yorum ekleme — Talep sahibi veya ilgili personel.
@@ -907,7 +938,7 @@ class TicketUpdateView(LoginRequiredMixin, UpdateView):
 @require_POST
 @transaction.atomic
 def ticket_add_comment_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     if user.role == Role.ADMIN:
@@ -1176,7 +1207,13 @@ def ticket_bulk_action_view(request):
         messages.error(request, 'Geçersiz bilet seçimi.')
         return redirect('tickets:ticket_list')
 
-    qs = Ticket.objects.select_for_update(of=('self',)).select_related('department').filter(pk__in=ticket_ids)
+    qs = (
+        Ticket.objects
+        .select_for_update(of=('self',))
+        .select_related('department')
+        .filter(pk__in=ticket_ids)
+        .order_by('pk')
+    )
     if user.role == Role.MANAGER:
         if not user.department_id:
             return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
@@ -1243,7 +1280,6 @@ def ticket_bulk_action_view(request):
         if new_priority not in dict(Priority.choices):
             messages.error(request, 'Geçersiz öncelik.')
             return redirect('tickets:ticket_list')
-        from .models import SLA_HOURS, add_business_hours
         affected = list(qs)
         for t in affected:
             t.priority = new_priority
@@ -1303,8 +1339,11 @@ def comment_attachment_download_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_attachment_delete_view(request, pk):
-    attachment = get_object_or_404(TicketAttachment.objects.select_related('ticket'), pk=pk)
-    ticket = attachment.ticket
+    attachment = get_object_or_404(TicketAttachment, pk=pk)
+    ticket = get_object_or_404(
+        Ticket.objects.select_for_update(of=('self',)), pk=attachment.ticket_id,
+    )
+    attachment = get_object_or_404(TicketAttachment, pk=pk, ticket=ticket)
     user = request.user
 
     is_uploader = attachment.uploaded_by == user and not _departmentless_staff(user, ticket)
@@ -1329,7 +1368,7 @@ def ticket_attachment_delete_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_delete_view(request, pk):
-    ticket = get_object_or_404(Ticket, pk=pk)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
     is_sender_open = (ticket.sender == user and ticket.status == Status.OPEN)
