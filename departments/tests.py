@@ -1,10 +1,16 @@
+from html.parser import HTMLParser
 from unittest.mock import patch
 
-from django.db import DatabaseError
-from django.test import TestCase
+from django.contrib.messages import get_messages
+from django.contrib.messages.storage.fallback import FallbackStorage
+from django.contrib.sessions.middleware import SessionMiddleware
+from django.db import DatabaseError, connection
+from django.test import RequestFactory, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from departments.models import Category, Department
+from departments.views import department_change_member_role
 from identity.models import AuditLog, Role, User
 
 
@@ -266,22 +272,213 @@ class DepartmentAccessControlTests(TestCase):
 
     # H19: Last active admin cannot be demoted through department_change_member_role
     def test_last_active_admin_cannot_be_demoted_via_department_role_change(self):
-        self.admin2.is_active = False
-        self.admin2.save(update_fields=['is_active'])
-        # Simulate another admin request where admin is the sole remaining active admin.
-        self.client.force_login(self.admin2)
-        # Re-check with an active admin attempting to demote the only active admin in DB:
-        self.admin2.is_active = True
-        self.admin2.save(update_fields=['is_active'])
-        self.client.force_login(self.admin2)
-        # Deactivate admin2 directly in DB to simulate a concurrent deactivation race.
+        # Keep an authenticated stale admin2 object while deactivating it in DB
+        # so the view runs (rather than login_required redirecting to login).
+        acting_admin = User.objects.get(pk=self.admin2.pk)
         User.objects.filter(pk=self.admin2.pk).update(is_active=False)
 
         url = reverse(
             'departments:department_change_member_role',
             kwargs={'pk': self.dept_a.pk, 'user_pk': self.admin.pk},
         )
-        resp = self.client.post(url, {'role': Role.EMPLOYEE})
+        request = RequestFactory().post(url, {'role': Role.EMPLOYEE})
+        request.user = acting_admin
+        SessionMiddleware(lambda r: None).process_request(request)
+        request.session.save()
+        request._messages = FallbackStorage(request)
+
+        resp = department_change_member_role(request, pk=self.dept_a.pk, user_pk=self.admin.pk)
         self.assertEqual(resp.status_code, 302)
+        self.assertEqual(
+            resp['Location'],
+            reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk}),
+        )
+        self.assertIn(
+            'Sistemdeki son aktif adminin rolü değiştirilemez.',
+            [m.message for m in get_messages(request)],
+        )
         self.admin.refresh_from_db()
         self.assertEqual(self.admin.role, Role.ADMIN)
+
+    def test_duplicate_category_name_in_same_department_shows_form_error(self):
+        self.client.force_login(self.admin)
+
+        create_url = reverse('departments:category_create', kwargs={'dept_pk': self.dept_a.pk})
+        resp = self.client.post(create_url, {'name': 'Ag', 'description': 'Duplicate'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('name', resp.context['form'].errors)
+        self.assertContains(resp, resp.context['form'].errors['name'][0])
+        self.assertEqual(Category.objects.filter(department=self.dept_a, name='Ag').count(), 1)
+
+        # Same name in a different department is allowed.
+        other_create_url = reverse('departments:category_create', kwargs={'dept_pk': self.dept_b.pk})
+        self.assertEqual(
+            self.client.post(other_create_url, {'name': 'Ag', 'description': 'Other dept'}).status_code,
+            302,
+        )
+        self.assertTrue(Category.objects.filter(department=self.dept_b, name='Ag').exists())
+
+        # CategoryUpdateView rejects renaming to an existing name in the same department.
+        second_cat = Category.objects.create(department=self.dept_a, name='VPN', description='Old')
+        update_url = reverse('departments:category_update', kwargs={'pk': second_cat.pk})
+        resp_upd = self.client.post(update_url, {'name': 'Ag', 'description': 'Changed'})
+        self.assertEqual(resp_upd.status_code, 200)
+        self.assertIn('name', resp_upd.context['form'].errors)
+        second_cat.refresh_from_db()
+        self.assertEqual(second_cat.name, 'VPN')
+        self.assertEqual(second_cat.description, 'Old')
+
+        # Updating description while keeping its own name succeeds.
+        resp_same = self.client.post(update_url, {'name': 'VPN', 'description': 'Updated'})
+        self.assertEqual(resp_same.status_code, 302)
+        second_cat.refresh_from_db()
+        self.assertEqual(second_cat.description, 'Updated')
+
+    def test_department_change_member_role_refuses_superuser(self):
+        super_admin = User.objects.create_superuser(
+            username='super_dept',
+            email='super@example.com',
+            password='StrongPassword!23',
+            role=Role.ADMIN,
+            department=self.dept_a,
+        )
+        self.client.force_login(self.admin)
+        url = reverse(
+            'departments:department_change_member_role',
+            kwargs={'pk': self.dept_a.pk, 'user_pk': super_admin.pk},
+        )
+        resp = self.client.post(url, {'role': Role.EMPLOYEE})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(
+            resp['Location'],
+            reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk}),
+        )
+        msgs = list(get_messages(resp.wsgi_request))
+        self.assertTrue(any('Süper' in m.message or 'süper' in m.message for m in msgs))
+        self.assertFalse(any(m.level_tag == 'success' for m in msgs))
+        super_admin.refresh_from_db()
+        self.assertEqual(super_admin.role, Role.ADMIN)
+        self.assertFalse(AuditLog.objects.filter(action__contains='super_dept').exists())
+
+    def test_manager_demote_form_uses_data_confirm_without_inline_js_xss(self):
+        xss_name = "'+alert(1)+'"
+        xss_manager = User.objects.create_user(
+            username='xss_mgr',
+            password='StrongPassword!23',
+            first_name=xss_name,
+            role=Role.MANAGER,
+            department=self.dept_a,
+        )
+        self.client.force_login(self.admin)
+        resp = self.client.get(
+            reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk})
+        )
+        self.assertEqual(resp.status_code, 200)
+
+        class FormParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.forms = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == 'form':
+                    self.forms.append(dict(attrs))
+
+        parser = FormParser()
+        parser.feed(resp.content.decode())
+
+        expected_action = reverse(
+            'departments:department_change_member_role',
+            kwargs={'pk': self.dept_a.pk, 'user_pk': xss_manager.pk},
+        )
+        matching = [f for f in parser.forms if f.get('action') == expected_action]
+        self.assertEqual(len(matching), 1)
+        form_attrs = matching[0]
+        self.assertEqual(form_attrs.get('onsubmit'), 'return confirm(this.dataset.confirm);')
+        self.assertIn('data-confirm', form_attrs)
+        self.assertIn(xss_name, form_attrs['data-confirm'])
+        self.assertNotIn('&#x27;', form_attrs['data-confirm'])
+
+    def test_department_detail_hides_add_personnel_for_employee(self):
+        employee = User.objects.create_user(
+            username='emp_detail',
+            password='StrongPassword!23',
+            role=Role.EMPLOYEE,
+            department=self.dept_a,
+        )
+        self.client.force_login(employee)
+        detail_url = reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk})
+        add_url = reverse('departments:department_add_personnel', kwargs={'pk': self.dept_a.pk})
+
+        with CaptureQueriesContext(connection) as queries:
+            resp = self.client.get(detail_url)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn('available_personnel', resp.context)
+        self.assertFalse(
+            any(
+                'department_id' in q['sql'] and 'IS NULL' in q['sql'].upper()
+                for q in queries.captured_queries
+            )
+        )
+        self.assertNotContains(resp, 'Üye Ekle')
+        self.assertNotContains(resp, 'addPersonnelForm')
+        self.assertNotContains(resp, add_url)
+        self.assertNotContains(resp, 'free_agent')
+
+    def test_department_detail_hides_add_personnel_for_other_department_manager(self):
+        manager_b = User.objects.create_user(
+            username='manager_b',
+            password='StrongPassword!23',
+            role=Role.MANAGER,
+            department=self.dept_b,
+        )
+        self.client.force_login(manager_b)
+        detail_url = reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk})
+        add_url = reverse('departments:department_add_personnel', kwargs={'pk': self.dept_a.pk})
+
+        with CaptureQueriesContext(connection) as queries:
+            resp = self.client.get(detail_url)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn('available_personnel', resp.context)
+        self.assertFalse(
+            any(
+                'department_id' in q['sql'] and 'IS NULL' in q['sql'].upper()
+                for q in queries.captured_queries
+            )
+        )
+        self.assertNotContains(resp, 'Üye Ekle')
+        self.assertNotContains(resp, 'addPersonnelForm')
+        self.assertNotContains(resp, add_url)
+        self.assertNotContains(resp, 'free_agent')
+
+    def test_department_detail_shows_add_personnel_for_own_manager(self):
+        self.client.force_login(self.manager_a)
+        detail_url = reverse('departments:department_detail', kwargs={'pk': self.dept_a.pk})
+        add_url = reverse('departments:department_add_personnel', kwargs={'pk': self.dept_a.pk})
+
+        resp = self.client.get(detail_url)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('available_personnel', resp.context)
+        self.assertIn(self.free_agent, list(resp.context['available_personnel']))
+        self.assertContains(resp, 'Üye Ekle')
+        self.assertContains(resp, 'id="addPersonnelForm"')
+        self.assertContains(resp, add_url)
+        self.assertContains(resp, 'free_agent')
+
+    def test_department_detail_shows_add_personnel_for_admin(self):
+        self.client.force_login(self.admin)
+        detail_url = reverse('departments:department_detail', kwargs={'pk': self.dept_b.pk})
+        add_url = reverse('departments:department_add_personnel', kwargs={'pk': self.dept_b.pk})
+
+        resp = self.client.get(detail_url)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('available_personnel', resp.context)
+        self.assertIn(self.free_agent, list(resp.context['available_personnel']))
+        self.assertContains(resp, 'Üye Ekle')
+        self.assertContains(resp, 'id="addPersonnelForm"')
+        self.assertContains(resp, add_url)
+        self.assertContains(resp, 'free_agent')

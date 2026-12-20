@@ -1,4 +1,6 @@
 import os
+import re
+
 from django.core.exceptions import ValidationError
 
 
@@ -52,3 +54,38 @@ def validate_avatar_content(value):
                 return
 
     raise ValidationError('Geçerli bir görsel dosyası yükleyin (PNG, JPG, WEBP).')
+
+
+_MAX_PK = (1 << 63) - 1
+
+
+def parse_pk(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text.isascii() or not text.isdigit():
+        return None
+    text = text.lstrip('0')
+    if not text or len(text) > 19:
+        return None
+    pk = int(text)
+    if pk <= 0 or pk > _MAX_PK:
+        return None
+    return pk
+
+
+PHONE_DIGIT_COUNT = 11
+
+
+def normalize_phone(phone):
+    phone = (phone or '').strip()
+    if not phone:
+        return None
+    digits = re.sub(r'\D', '', phone)
+    if len(digits) != PHONE_DIGIT_COUNT:
+        raise ValidationError(
+            f'Telefon numarası {PHONE_DIGIT_COUNT} haneli olmalıdır (ör. 05XX XXX XX XX).'
+        )
+    if not digits.startswith('0'):
+        raise ValidationError('Telefon numarası "0" ile başlamalıdır.')
+    return digits

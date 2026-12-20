@@ -119,7 +119,8 @@
                                                 <form method="post"
                                                       action="{% url 'departments:department_change_member_role' department.pk mgr.pk %}"
                                                       class="d-inline"
-                                                      onsubmit="return confirm('{% blocktrans with name=mgr.get_full_name|default:mgr.username %}{{ name }} adlı kullanıcının yöneticilik rolünü düşürmek istediğinize emin misiniz?{% endblocktrans %}');">
+                                                      data-confirm="{% blocktrans with name=mgr.get_full_name|default:mgr.username %}{{ name }} adlı kullanıcının yöneticilik rolünü düşürmek istediğinize emin misiniz?{% endblocktrans %}"
+                                                      onsubmit="return confirm(this.dataset.confirm);">
                                                     {% csrf_token %}
                                                     <input type="hidden" name="role" value="AGENT">
                                                     <button type="submit" class="btn btn-outline-warning btn-sm" title="{% trans 'Personel rolüne düşür' %}">
@@ -153,13 +154,16 @@
                     <h6 class="text-muted mb-0">
                         <i class="bi bi-people me-1"></i>{% blocktrans with n=members|length %}Departman Uyeleri ({{ n }}){% endblocktrans %}
                     </h6>
-                    {% if available_personnel %}
-                        <button type="button" class="btn btn-outline-dark btn-sm" data-bs-toggle="collapse" data-bs-target="#addPersonnelForm">
-                            <i class="bi bi-plus-lg me-1"></i>{% trans "Üye Ekle" %}
-                        </button>
+                    {% if user.role == 'ADMIN' or user.role == 'MANAGER' and user.department_id == department.pk %}
+                        {% if available_personnel %}
+                            <button type="button" class="btn btn-outline-dark btn-sm" data-bs-toggle="collapse" data-bs-target="#addPersonnelForm">
+                                <i class="bi bi-plus-lg me-1"></i>{% trans "Üye Ekle" %}
+                            </button>
+                        {% endif %}
                     {% endif %}
                 </div>
 
+                {% if user.role == 'ADMIN' or user.role == 'MANAGER' and user.department_id == department.pk %}
                 <div class="collapse mb-3" id="addPersonnelForm">
                     {% if available_personnel %}
                         <form method="post" action="{% url 'departments:department_add_personnel' department.pk %}" class="d-flex gap-2">
@@ -182,6 +186,7 @@
                         <p class="text-muted small mb-0">{% trans "Eklenebilecek boşta personel bulunmuyor." %}</p>
                     {% endif %}
                 </div>
+                {% endif %}
 
                 {% if members %}
                     <div class="table-responsive">
