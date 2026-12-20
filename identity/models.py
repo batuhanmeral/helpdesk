@@ -2,7 +2,8 @@ import hashlib
 
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
-from django.db import models
+from django.db import models, transaction
+from django.dispatch import receiver
 from django.utils.translation import gettext_lazy as _
 
 from .validators import (
@@ -68,11 +69,32 @@ class User(AbstractUser):
         return f"{self.get_full_name() or self.username} ({self.get_role_display()})"
 
     def save(self, *args, **kwargs):
-        if self.is_superuser and self.role != Role.ADMIN:
-            self.role = Role.ADMIN
-        if self.role == Role.ADMIN and not self.is_staff:
-            self.is_staff = True
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            update_fields = set(update_fields)
+            kwargs['update_fields'] = update_fields
+        if update_fields is None or {'role', 'is_superuser', 'is_staff'} & update_fields:
+            if self.is_superuser:
+                self.role = Role.ADMIN
+                if update_fields is not None:
+                    update_fields.add('role')
+            self.is_staff = self.role == Role.ADMIN
+            if update_fields is not None:
+                update_fields.add('is_staff')
+
+        old_avatar = ''
+        if self.pk is not None and (update_fields is None or 'avatar' in update_fields):
+            old_avatar = (
+                User.objects.filter(pk=self.pk).values_list('avatar', flat=True).first()
+                or ''
+            )
+
         super().save(*args, **kwargs)
+
+        if old_avatar:
+            new_avatar = self.avatar.name if self.avatar else ''
+            if old_avatar != new_avatar:
+                _schedule_avatar_cleanup(self.avatar.storage, old_avatar)
 
     @property
     def is_employee(self):
@@ -102,6 +124,24 @@ class User(AbstractUser):
         else:
             parts.append(mtime.isoformat())
         return hashlib.sha256(':'.join(parts).encode()).hexdigest()[:12]
+
+
+def _schedule_avatar_cleanup(storage, avatar_name):
+    if not avatar_name:
+        return
+
+    def _cleanup():
+        if not User.objects.filter(avatar=avatar_name).exists():
+            storage.delete(avatar_name)
+
+    transaction.on_commit(_cleanup)
+
+
+@receiver(models.signals.post_delete, sender=User)
+def _cleanup_deleted_user_avatar(sender, instance, **kwargs):
+    avatar_name = instance.avatar.name if instance.avatar else ''
+    if avatar_name:
+        _schedule_avatar_cleanup(instance.avatar.storage, avatar_name)
 
 
 class AuditLog(models.Model):

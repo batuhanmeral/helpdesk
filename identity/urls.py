@@ -17,6 +17,7 @@ urlpatterns = [
     path('users/<int:pk>/', views.UserDetailView.as_view(), name='user_detail'),
     path('users/<int:pk>/avatar/', views.user_avatar_view, name='user_avatar'),
     path('users/<int:pk>/update/', views.UserUpdateView.as_view(), name='user_update'),
+    path('users/<int:pk>/password/', views.UserPasswordResetView.as_view(), name='user_password_reset'),
     path('users/<int:pk>/delete/', views.user_delete_view, name='user_delete'),
     path('users/<int:pk>/deactivate/', views.user_deactivate_view, name='user_deactivate'),
     path('users/<int:pk>/approve/', views.user_approve_view, name='user_approve'),

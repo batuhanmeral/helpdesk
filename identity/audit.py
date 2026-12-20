@@ -12,10 +12,13 @@ def _parse_ip(value):
     if isinstance(value, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         return value
     text = (value or '').strip()
-    if not text:
+    if not text or '%' in text:
         return None
     try:
-        return ipaddress.ip_address(text)
+        address = ipaddress.ip_address(text)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            return address.ipv4_mapped
+        return address
     except ValueError:
         return None
 

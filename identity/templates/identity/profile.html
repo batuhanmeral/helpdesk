@@ -243,18 +243,27 @@
             </div>
         </div>
 
-        <!-- Hesap silme -->
+        <!-- Hesap deaktif etme -->
         <div class="card border-0 shadow-sm mt-4">
             <div class="card-body p-4">
-                <h6 class="text-danger mb-3">{% trans "Hesabımı Sil" %}</h6>
+                <h6 class="text-danger mb-3">{% trans "Hesabımı Deaktif Et" %}</h6>
                 <p class="text-muted small mb-3">
                     {% trans "Bu işlem hesabınızı deaktif eder ve oturumunuzu sonlandırır. Geri almak için admin ile iletişime geçmeniz gerekir." %}
                 </p>
                 <form method="post" action="{% url 'identity:profile_delete' %}"
-                      onsubmit="return confirm('{% trans 'Hesabınızı silmek istediğinize emin misiniz? Bu işlem geri alınamaz.' %}');">
+                      onsubmit="return confirm('{% trans 'Hesabınızı deaktif etmek istediğinize emin misiniz?' %}');">
                     {% csrf_token %}
+                    <div class="mb-3">
+                        <label for="id_deactivate_password" class="form-label">{% trans "Mevcut Şifre" %}</label>
+                        <input type="password"
+                               name="password"
+                               id="id_deactivate_password"
+                               class="form-control"
+                               autocomplete="current-password"
+                               required>
+                    </div>
                     <button type="submit" class="btn btn-outline-danger btn-sm">
-                        <i class="bi bi-trash me-1"></i>{% trans "Hesabımı Sil" %}
+                        <i class="bi bi-person-slash me-1"></i>{% trans "Hesabımı Deaktif Et" %}
                     </button>
                 </form>
             </div>

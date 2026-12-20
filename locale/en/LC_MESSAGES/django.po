@@ -1734,3 +1734,44 @@ msgstr "Transfer Ticket"
 
 msgid "Mevcut Departman:"
 msgstr "Current Department:"
+
+msgid "Hesabımı Deaktif Et"
+msgstr "Deactivate My Account"
+
+msgid "Hesabınızı deaktif etmek istediğinize emin misiniz?"
+msgstr "Are you sure you want to deactivate your account?"
+
+msgid "Şifre Sıfırla"
+msgstr "Reset Password"
+
+msgid "Kullanıcı Şifresini Sıfırla"
+msgstr "Reset User Password"
+
+msgid "Bu işlem seçili kullanıcının şifresini değiştirir ve mevcut oturumlarını sonlandırır."
+msgstr "This changes the selected user's password and ends their active sessions."
+
+msgid "Bu kullanıcı adı zaten kullanılıyor."
+msgstr "This username is already in use."
+
+msgid "Çok fazla kayıt işlemi yapıldı. Lütfen bir saat sonra tekrar deneyin."
+msgstr "Too many registrations. Please try again in an hour."
+
+msgid "Mevcut şifreniz hatalı."
+msgstr "Your current password is incorrect."
+
+msgid "Sistemdeki son aktif admin hesabı deaktif edilemez."
+msgstr "You cannot deactivate the last active admin account."
+
+#, python-format
+msgid "\"%(username)s\" hesabınız deaktif edildi."
+msgstr "Your account \"%(username)s\" has been deactivated."
+
+msgid "Hesap değişti. Sayfayı yenileyip tekrar deneyin."
+msgstr "The account has changed. Reload the page and try again."
+
+msgid "Bu işlem için yetkiniz bulunmamaktadır."
+msgstr "You do not have permission to perform this action."
+
+#, python-format
+msgid "\"%(username)s\" kullanıcısının şifresi başarıyla güncellendi."
+msgstr "The password for \"%(username)s\" has been updated."

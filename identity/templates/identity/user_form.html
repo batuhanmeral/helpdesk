@@ -22,6 +22,10 @@
                 <form method="post" novalidate id="userForm"
                       onsubmit="return confirmAdminRoleAssignment();">
                     {% csrf_token %}
+                    {% if profile_user %}
+                        <input type="hidden" name="original_role" value="{{ request.POST.original_role|default:profile_user.role }}">
+                        <input type="hidden" name="original_active" value="{% firstof request.POST.original_active profile_user.is_active|yesno:'1,0' %}">
+                    {% endif %}
 
                     <!-- Kullanıcı Adı -->
                     <div class="mb-3">
@@ -94,9 +98,12 @@
                             <input type="text"
                                    name="phone"
                                    id="id_phone"
-                                   class="form-control"
+                                   class="form-control {% if form.phone.errors %}is-invalid{% endif %}"
                                    value="{{ form.phone.value|default:'' }}"
                                    placeholder="05XX XXX XX XX">
+                            {% if form.phone.errors %}
+                                <div class="invalid-feedback">{{ form.phone.errors.0 }}</div>
+                            {% endif %}
                         </div>
                     </div>
 
