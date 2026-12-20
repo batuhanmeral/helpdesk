@@ -341,3 +341,61 @@ class ReportSecurityAndBehaviorTests(TestCase):
             resp_many = self.client.get(reverse('reports:dashboard'))
         self.assertEqual(resp_many.status_code, 200)
         self.assertEqual(len(ctx_many), len(ctx_one))
+
+    def test_departmentless_manager_sees_no_departmentless_tickets_or_agents(self):
+        deptless_manager = User.objects.create_user(
+            'deptless_mgr_r', password='x', role=Role.MANAGER, department=None,
+        )
+        deptless_agent = User.objects.create_user(
+            'deptless_agent_r', password='x', role=Role.AGENT, department=None,
+        )
+        deptless_emp = User.objects.create_user(
+            'deptless_emp_r', password='x', role=Role.EMPLOYEE, department=None,
+        )
+        Ticket.objects.create(
+            subject='Gizli departmansiz bilet', message='x',
+            sender=deptless_emp, department=None, assigned_to=deptless_agent,
+        )
+        Ticket.objects.create(
+            subject='BT bileti', message='x',
+            sender=self.employee, department=self.dept,
+        )
+
+        # ReportFilterForm querysets and apply() must not match department=None.
+        form = ReportFilterForm(user=deptless_manager)
+        self.assertEqual(form.fields['department'].queryset.count(), 0)
+        self.assertEqual(form.fields['category'].queryset.count(), 0)
+        self.assertEqual(form.fields['sender'].queryset.count(), 0)
+        self.assertEqual(form.fields['assigned_to'].queryset.count(), 0)
+        self.assertEqual(form.apply(Ticket.objects.all(), deptless_manager).count(), 0)
+
+        # Report dashboard must show 0 tickets and 0 personnel.
+        self.client.force_login(deptless_manager)
+        dash = self.client.get(reverse('reports:dashboard'))
+        self.assertEqual(dash.status_code, 200)
+        self.assertEqual(dash.context['total_tickets'], 0)
+        self.assertEqual(dash.context['departments'], [])
+        self.assertEqual(dash.context['personnel'], [])
+        self.assertNotContains(dash, 'deptless_agent_r')
+
+        # Exports must contain zero rows for a departmentless manager.
+        csv_text = self.client.get(reverse('reports:export_csv')).content.decode('utf-8-sig')
+        csv_rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertEqual(len(csv_rows), 1)
+        self.assertNotIn('Gizli departmansiz bilet', csv_text)
+
+        xlsx_resp = self.client.get(reverse('reports:export_excel'))
+        ws = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content)).active
+        self.assertEqual(ws.max_row, 1)
+
+        from reports import views as report_views
+        captured = {}
+        orig_render = report_views.render_to_string
+        with patch(
+            'reports.views.render_to_string',
+            side_effect=lambda tpl, ctx, *a, **kw: (captured.update(ctx), orig_render(tpl, ctx, *a, **kw))[1],
+        ):
+            pdf_resp = self.client.get(reverse('reports:export_pdf'))
+        self.assertEqual(pdf_resp.status_code, 200)
+        self.assertEqual(captured['rows'], [])
+        self.assertEqual(captured['total'], 0)

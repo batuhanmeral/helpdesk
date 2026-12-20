@@ -117,6 +117,12 @@ def format_duration_short(seconds):
 
 class TicketQuerySet(models.QuerySet):
 
+    def for_department(self, department):
+        dept_id = getattr(department, 'pk', department)
+        if not dept_id:
+            return self.none()
+        return self.filter(department_id=dept_id)
+
     def visible_to(self, user):
         from identity.models import Role
         if not getattr(user, 'is_authenticated', False):

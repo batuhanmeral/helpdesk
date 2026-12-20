@@ -206,8 +206,10 @@ class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
 
         if user.role == Role.ADMIN:
             dept_qs = Department.objects.all()
-        else:
+        elif user.department_id:
             dept_qs = Department.objects.filter(pk=user.department_id)
+        else:
+            dept_qs = Department.objects.none()
 
         dept_status_rows = (
             ticket_qs.values('department_id')
@@ -287,10 +289,12 @@ class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
 
         if user.role == Role.ADMIN:
             user_qs = User.objects.filter(role=Role.AGENT, is_active=True)
-        else:
+        elif user.department_id:
             user_qs = User.objects.filter(
-                role=Role.AGENT, is_active=True, department=user.department
+                role=Role.AGENT, is_active=True, department_id=user.department_id
             )
+        else:
+            user_qs = User.objects.none()
 
         agent_rows = (
             ticket_qs.filter(assigned_to__isnull=False)

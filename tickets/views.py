@@ -183,19 +183,9 @@ class TicketListView(LoginRequiredMixin, ListView):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Ticket.objects.select_related(
+        qs = Ticket.objects.visible_to(user).select_related(
             'sender', 'assigned_to', 'department', 'category',
         ).prefetch_related('tags')
-
-        if user.role == Role.ADMIN:
-            pass
-        elif user.role in (Role.AGENT, Role.MANAGER):
-            if user.department_id:
-                qs = qs.filter(Q(department=user.department) | Q(sender=user))
-            else:
-                qs = qs.filter(sender=user)
-        else:
-            qs = qs.filter(sender=user)
 
         q = self.request.GET.get('q', '').strip()
         if q:
@@ -306,20 +296,25 @@ class TicketListView(LoginRequiredMixin, ListView):
             context['filter_users'] = base_users
             context['assignee_users'] = base_users.filter(role=Role.AGENT)
         elif user.role in (Role.AGENT, Role.MANAGER):
-            context['categories'] = (
-                Category.objects
-                .select_related('department')
-                .filter(department=user.department)
-                .order_by('name')
-            )
-            base_users = (
-                UserModel.objects
-                .filter(is_active=True, department=user.department)
-                .select_related('department')
-                .order_by('first_name', 'last_name', 'username')
-            )
-            context['filter_users'] = base_users
-            context['assignee_users'] = base_users.filter(role=Role.AGENT)
+            if user.department_id:
+                context['categories'] = (
+                    Category.objects
+                    .select_related('department')
+                    .filter(department_id=user.department_id)
+                    .order_by('name')
+                )
+                base_users = (
+                    UserModel.objects
+                    .filter(is_active=True, department_id=user.department_id)
+                    .select_related('department')
+                    .order_by('first_name', 'last_name', 'username')
+                )
+                context['filter_users'] = base_users
+                context['assignee_users'] = base_users.filter(role=Role.AGENT)
+            else:
+                context['categories'] = Category.objects.none()
+                context['filter_users'] = UserModel.objects.none()
+                context['assignee_users'] = UserModel.objects.none()
         else:
             context['departments'] = Department.objects.order_by('name')
             context['categories'] = (
@@ -1185,7 +1180,7 @@ def ticket_bulk_action_view(request):
     if user.role == Role.MANAGER:
         if not user.department_id:
             return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
-        qs = qs.filter(department=user.department)
+        qs = qs.for_department(user.department_id)
 
     if action == 'resolve':
         target = qs.filter(status=Status.IN_PROGRESS)
@@ -1365,19 +1360,9 @@ class KanbanView(LoginRequiredMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         user = self.request.user
 
-        qs = Ticket.objects.select_related(
+        qs = Ticket.objects.visible_to(user).select_related(
             'sender', 'assigned_to', 'department', 'category',
         ).prefetch_related('tags')
-
-        if user.role == Role.ADMIN:
-            pass
-        elif user.role in (Role.AGENT, Role.MANAGER):
-            if user.department_id:
-                qs = qs.filter(Q(department=user.department) | Q(sender=user))
-            else:
-                qs = qs.filter(sender=user)
-        else:
-            qs = qs.filter(sender=user)
 
         from django.utils import timezone
         closed_cutoff = timezone.now() - timedelta(days=30)
@@ -1548,15 +1533,19 @@ class CannedResponseForm(forms.ModelForm):
 
         if user is not None and user.role == Role.MANAGER:
             # Manager kendi departmanı dışına yanıt yazamaz; alan sabitlenir.
-            self.fields['department'].queryset = Department.objects.filter(
-                pk=user.department_id
-            )
             self.fields['department'].empty_label = None
-            self.fields['department'].initial = user.department_id
             self.fields['department'].required = True
-            self.fields['category'].queryset = Category.objects.filter(
-                department_id=user.department_id
-            ).select_related('department').order_by('name')
+            if user.department_id:
+                self.fields['department'].queryset = Department.objects.filter(
+                    pk=user.department_id
+                )
+                self.fields['department'].initial = user.department_id
+                self.fields['category'].queryset = Category.objects.filter(
+                    department_id=user.department_id
+                ).select_related('department').order_by('name')
+            else:
+                self.fields['department'].queryset = Department.objects.none()
+                self.fields['category'].queryset = Category.objects.none()
         else:
             self.fields['category'].queryset = (
                 Category.objects

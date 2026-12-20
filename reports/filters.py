@@ -47,19 +47,25 @@ class ReportFilterForm(forms.Form):
                 .order_by('department__name', 'first_name', 'last_name')
             )
         else:
-            self.fields['department'].queryset = Department.objects.filter(pk=user.department_id)
-            self.fields['department'].initial = user.department_id
             self.fields['department'].disabled = True
-            self.fields['category'].queryset = (
-                Category.objects.filter(department=user.department)
-                .select_related('department')
-                .order_by('name')
-            )
-            base_users = User.objects.filter(
-                is_active=True, department=user.department
-            ).order_by('first_name', 'last_name')
-            self.fields['sender'].queryset = base_users
-            self.fields['assigned_to'].queryset = base_users.filter(role=Role.AGENT)
+            if user.department_id:
+                self.fields['department'].queryset = Department.objects.filter(pk=user.department_id)
+                self.fields['department'].initial = user.department_id
+                self.fields['category'].queryset = (
+                    Category.objects.filter(department_id=user.department_id)
+                    .select_related('department')
+                    .order_by('name')
+                )
+                base_users = User.objects.filter(
+                    is_active=True, department_id=user.department_id
+                ).order_by('first_name', 'last_name')
+                self.fields['sender'].queryset = base_users
+                self.fields['assigned_to'].queryset = base_users.filter(role=Role.AGENT)
+            else:
+                self.fields['department'].queryset = Department.objects.none()
+                self.fields['category'].queryset = Category.objects.none()
+                self.fields['sender'].queryset = User.objects.none()
+                self.fields['assigned_to'].queryset = User.objects.none()
 
         self.fields['tag'].queryset = Tag.objects.order_by('name')
 
@@ -72,7 +78,7 @@ class ReportFilterForm(forms.Form):
 
     def apply(self, qs, user):
         if user.role == Role.MANAGER:
-            qs = qs.filter(department=user.department)
+            qs = qs.for_department(user.department_id)
         elif user.role != Role.ADMIN:
             qs = qs.none()
 

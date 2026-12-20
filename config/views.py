@@ -29,7 +29,7 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             ).select_related('department', 'assigned_to')[:5]
 
         elif user.role == Role.AGENT:
-            dept_tickets = Ticket.objects.filter(department=user.department)
+            dept_tickets = Ticket.objects.for_department(user.department_id)
             context.update(dept_tickets.aggregate(
                 dept_open=Count('pk', filter=Q(status=Status.OPEN)),
                 dept_in_progress=Count('pk', filter=Q(status=Status.IN_PROGRESS)),
@@ -45,7 +45,7 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             ).exclude(status__in=[Status.OPEN, Status.IN_PROGRESS]).order_by('-created_at')[:5]
 
         elif user.role == Role.MANAGER:
-            dept_tickets = Ticket.objects.filter(department=user.department)
+            dept_tickets = Ticket.objects.for_department(user.department_id)
             context.update(dept_tickets.aggregate(
                 dept_total=Count('pk'),
                 dept_open=Count('pk', filter=Q(status=Status.OPEN)),
@@ -56,12 +56,15 @@ class DashboardView(LoginRequiredMixin, TemplateView):
             ))
 
             from identity.models import User
-            context['personnel_load'] = User.objects.filter(
-                department=user.department,
-                role=Role.AGENT,
-            ).annotate(
-                active=Count('assigned_tickets', filter=Q(assigned_tickets__status=Status.IN_PROGRESS)),
-            ).order_by('-active')[:10]
+            if user.department_id:
+                context['personnel_load'] = User.objects.filter(
+                    department_id=user.department_id,
+                    role=Role.AGENT,
+                ).annotate(
+                    active=Count('assigned_tickets', filter=Q(assigned_tickets__status=Status.IN_PROGRESS)),
+                ).order_by('-active')[:10]
+            else:
+                context['personnel_load'] = User.objects.none()
 
             context['recent_tickets'] = dept_tickets.select_related(
                 'sender', 'assigned_to'
