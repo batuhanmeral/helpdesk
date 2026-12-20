@@ -68,6 +68,18 @@
                                 class="form-select {% if form.category.errors %}is-invalid{% endif %}"
                                 {% if not form.department.value %}disabled{% endif %}>
                             <option value="">{% if form.department.value %}{% trans "Kategori seçin..." %}{% else %}{% trans "Önce departman seçin..." %}{% endif %}</option>
+                            {% if form.department.value %}
+                                {% with current_dept=form.department.value|stringformat:"s" current_cat=form.category.value|stringformat:"s" %}
+                                    {% for choice in form.category.field.queryset %}
+                                        {% if choice.department_id|stringformat:"s" == current_dept %}
+                                            <option value="{{ choice.pk }}"
+                                                {% if current_cat == choice.pk|stringformat:"s" %}selected{% endif %}>
+                                                {{ choice.name }}
+                                            </option>
+                                        {% endif %}
+                                    {% endfor %}
+                                {% endwith %}
+                            {% endif %}
                         </select>
                         {% if form.category.errors %}
                             <div class="invalid-feedback">{{ form.category.errors.0 }}</div>
@@ -96,12 +108,13 @@
                     <div class="mb-3">
                         <label class="form-label">{% trans "Etiketler" %} <small class="text-muted">{% trans "(opsiyonel)" %}</small></label>
                         <div class="d-flex flex-wrap gap-2 p-2 border rounded">
+                            {% with selected_tags=form.tags.value %}
                             {% for tag in form.tags.field.queryset %}
                                 <label class="d-inline-flex align-items-center" style="cursor:pointer;">
                                     <input type="checkbox" name="tags" value="{{ tag.pk }}"
                                            class="btn-check"
                                            id="tag_{{ tag.pk }}"
-                                           {% if tag.pk in form.tags.value or tag in form.tags.value %}checked{% endif %}>
+                                           {% if tag.pk in selected_tags or tag.pk|stringformat:"s" in selected_tags or tag in selected_tags %}checked{% endif %}>
                                     <span class="badge rounded-pill"
                                           style="background-color: {{ tag.color }}; padding: .45em .8em; font-size: .85rem; border: 2px solid transparent;"
                                           data-tag-pill="{{ tag.pk }}">
@@ -111,6 +124,7 @@
                             {% empty %}
                                 <small class="text-muted">{% trans "Henüz etiket tanımlanmamış (admin panelinden ekleyebilirsiniz)." %}</small>
                             {% endfor %}
+                            {% endwith %}
                         </div>
                         {% if form.tags.errors %}
                             <div class="invalid-feedback d-block">{{ form.tags.errors.0 }}</div>
@@ -187,7 +201,7 @@
 <script>
     const deptSelect = document.getElementById('id_department');
     const catSelect = document.getElementById('id_category');
-    const initialCatId = '{{ form.category.value|default:"" }}';
+    const initialCatId = '{{ form.category.value|default:""|escapejs }}';
 
     function loadCategories(deptId, selectedCatId) {
         catSelect.innerHTML = '<option value="">{% trans "Yükleniyor..." %}</option>';
