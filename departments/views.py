@@ -17,6 +17,7 @@ from config.deletion import AuditedDeleteView
 from identity.permissions import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from identity.validators import parse_pk
 from identity.audit import audit_log, AuditCategory
+from tickets.assignments import release_assigned_tickets
 
 from .models import Department, Category
 
@@ -408,6 +409,14 @@ def department_change_member_role(request, pk, user_pk):
         old_role = target_user.get_role_display()
         target_user.role = new_role
         target_user.save(update_fields=['role'])
+
+        if new_role == Role.EMPLOYEE:
+            release_assigned_tickets(
+                [target_user],
+                actor=actor,
+                reason='Atanan personelin rolü değiştirildiği için atama kaldırıldı.',
+                request=request,
+            )
 
         new_role_display = dict(Role.choices).get(new_role, new_role)
         audit_log(request, AuditCategory.USER,

@@ -144,6 +144,16 @@ def _departmentless_staff(user, ticket):
     )
 
 
+def _can_resolve_ticket(user, ticket):
+    if user.role == Role.ADMIN:
+        return True
+    return (
+        user.role in (Role.AGENT, Role.MANAGER)
+        and ticket.assigned_to_id == user.pk
+        and not _departmentless_staff(user, ticket)
+    )
+
+
 def _can_access_internal_notes(user, ticket):
     # Requesters cannot read or write internal notes, even as admins.
     if user.pk == ticket.sender_id:
@@ -565,7 +575,7 @@ class TicketDetailView(LoginRequiredMixin, DetailView):
         context['is_assignee'] = (ticket.assigned_to_id == user.pk)
         context['can_resolve'] = (
             ticket.status == Status.IN_PROGRESS
-            and (context['is_assignee'] or user.role == Role.ADMIN)
+            and _can_resolve_ticket(user, ticket)
         )
         context['awaiting_confirmation'] = (
             ticket.status == Status.RESOLVED and context['is_sender']
@@ -725,10 +735,7 @@ def ticket_resolve_view(request, pk):
     user = request.user
     ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
-    is_assigned = ticket.assigned_to == user and not _departmentless_staff(user, ticket)
-    is_admin = (user.role == Role.ADMIN)
-
-    if not (is_assigned or is_admin):
+    if not _can_resolve_ticket(user, ticket):
         return HttpResponseForbidden(
             'Sadece bileti üstlenen personel veya Admin çözüm işaretleyebilir.'
         )
@@ -1080,6 +1087,12 @@ def ticket_reject_resolution_view(request, pk):
             f'Talep sahibi çözümü reddetti (#{ticket.reopen_count}/{2}). Gerekçe: {reason[:120]}',
             request=request, action_type=TicketActionType.RESOLUTION_REJECTED,
         )
+        if ticket.status == Status.OPEN:
+            log_ticket_action(
+                ticket, user,
+                'Atanan personel uygun olmadığı için bilet açık duruma alındı.',
+                request=request, action_type=TicketActionType.UNASSIGNED,
+            )
     else:
         log_ticket_action(
             ticket, user,
@@ -1087,7 +1100,12 @@ def ticket_reject_resolution_view(request, pk):
             request=request, action_type=TicketActionType.ESCALATED,
         )
 
-    if reopened:
+    if reopened and ticket.status == Status.OPEN:
+        msg = (
+            f'"{ticket.subject}" (#{ticket.pk}) bileti talep sahibi tarafından '
+            f'çözümsüz olarak işaretlendi ve yeniden açık duruma alındı. Gerekçe: {reason[:120]}'
+        )
+    elif reopened:
         msg = (
             f'"{ticket.subject}" (#{ticket.pk}) bileti talep sahibi tarafından '
             f'çözümsüz olarak işaretlendi ve yeniden işleme alındı. Gerekçe: {reason[:120]}'
@@ -1099,7 +1117,13 @@ def ticket_reject_resolution_view(request, pk):
         )
     _notify_department_team(ticket, msg)
 
-    if reopened:
+    if reopened and ticket.status == Status.OPEN:
+        messages.warning(
+            request,
+            f'Sorununuzun devam ettiğini kaydettik. Biletiniz yeniden açıldı ve atama bekliyor '
+            f'(kalan red hakkı: {2 - ticket.reopen_count}).',
+        )
+    elif reopened:
         messages.warning(
             request,
             f'Sorununuzun devam ettiğini kaydettik. Biletiniz yeniden işleme alındı '
@@ -1447,7 +1471,7 @@ def ticket_change_status_view(request, pk):
         return JsonResponse({'ok': True, 'status': ticket.status, 'assigned_to_id': ticket.assigned_to_id})
 
     if target == Status.RESOLVED and ticket.status == Status.IN_PROGRESS:
-        if not (user.role == Role.ADMIN or (ticket.assigned_to == user and not _departmentless_staff(user, ticket))):
+        if not _can_resolve_ticket(user, ticket):
             return JsonResponse({'ok': False, 'error': 'Bileti üstlenen veya Admin çözüm işaretleyebilir.'}, status=403)
         note = request.POST.get('resolution_note', '').strip()
         if not note:

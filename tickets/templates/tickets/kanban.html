@@ -190,9 +190,9 @@
         if (fromStatus === 'OPEN' && toStatus === 'IN_PROGRESS') {
             return (userRole === 'AGENT' || userRole === 'MANAGER') && sameDept;
         }
-        // IN_PROGRESS → RESOLVED: Atanan kişi veya Admin (artık doğrudan CLOSED yok)
+        // IN_PROGRESS → RESOLVED: Atanan personel/yönetici veya Admin (artık doğrudan CLOSED yok)
         if (fromStatus === 'IN_PROGRESS' && toStatus === 'RESOLVED') {
-            return isAdmin || assignedId === userId;
+            return isAdmin || ((userRole === 'AGENT' || userRole === 'MANAGER') && assignedId === userId);
         }
         // CLOSED/ESCALATED → OPEN: Yalnızca Admin override
         if ((fromStatus === 'CLOSED' || fromStatus === 'ESCALATED') && toStatus === 'OPEN') {

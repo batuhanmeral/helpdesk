@@ -551,7 +551,10 @@ class TicketOperationTests(TicketFactoryMixin, TestCase):
     def test_auto_close_rechecks_candidates_under_lock(self):
         old = timezone.now() - timedelta(days=AUTO_CLOSE_DAYS + 1)
         rejected, recent, eligible = [
-            self.create_ticket(self.sender, self.dept, status=Status.RESOLVED, resolved_at=old)
+            self.create_ticket(
+                self.sender, self.dept, assigned_to=self.agent,
+                status=Status.RESOLVED, resolved_at=old,
+            )
             for _ in range(3)
         ]
 

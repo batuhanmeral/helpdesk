@@ -331,7 +331,7 @@ class Ticket(models.Model):
         }
         events = self.history.filter(
             Q(action_type__in=enter_types) | Q(action_type__in=exit_types),
-        ).order_by('created_at').values_list('action_type', 'created_at')
+        ).order_by('created_at', 'pk').values_list('action_type', 'created_at')
 
         total = timedelta(0)
         in_progress_since = None
@@ -470,6 +470,16 @@ class Ticket(models.Model):
             'status', 'resolution_confirmed', 'closed_at', 'updated_at',
         ])
 
+    def _has_workable_assignee(self):
+        from identity.models import Role, User
+        if not self.assigned_to_id:
+            return False
+        return User.objects.filter(
+            pk=self.assigned_to_id,
+            is_active=True,
+            role__in=(Role.AGENT, Role.MANAGER, Role.ADMIN),
+        ).exists()
+
     def reject_resolution(self, reason):
         if not reason or not reason.strip():
             raise ValueError('Red gerekçesi zorunlu')
@@ -479,11 +489,15 @@ class Ticket(models.Model):
             return False
         self.reopen_count = new_count
         self.rejection_reason = reason.strip()
-        self.status = Status.IN_PROGRESS
+        if self._has_workable_assignee():
+            self.status = Status.IN_PROGRESS
+        else:
+            self.status = Status.OPEN
+            self.assigned_to = None
         self.resolution_confirmed = False
         self.resolved_at = None
         self.save(update_fields=[
-            'reopen_count', 'rejection_reason', 'status',
+            'reopen_count', 'rejection_reason', 'status', 'assigned_to',
             'resolution_confirmed', 'resolved_at', 'updated_at',
         ])
         return True

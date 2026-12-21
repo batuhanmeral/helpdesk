@@ -27,6 +27,7 @@ from .models import User, Role
 from .registration import register_pending_user
 from .validators import normalize_phone, parse_pk
 from departments.models import Department
+from tickets.assignments import release_assigned_tickets
 from tickets.resolutions import user_resolution_stats
 
 
@@ -365,6 +366,12 @@ def profile_delete_view(request):
 
         user.is_active = False
         user.save(update_fields=['is_active'])
+        release_assigned_tickets(
+            [user],
+            actor=user,
+            reason='Atanan personel hesabını deaktif ettiği için atama kaldırıldı.',
+            request=request,
+        )
         audit_log(request, AuditCategory.USER, 'Kullanıcı kendi hesabını deaktif etti',
                   actor=user, target=user)
 
@@ -622,6 +629,22 @@ class UserUpdateView(permissions.AdminRequiredMixin, UpdateView):
             return self.form_invalid(form)
 
         response = super().form_valid(form)
+        deactivated = self._old_is_active and not self.object.is_active
+        demoted_to_employee = (
+            self._old_role != Role.EMPLOYEE and self.object.role == Role.EMPLOYEE
+        )
+        if deactivated or demoted_to_employee:
+            reason = (
+                'Atanan personel deaktif edildiği için atama kaldırıldı.'
+                if deactivated
+                else 'Atanan personelin rolü değiştirildiği için atama kaldırıldı.'
+            )
+            release_assigned_tickets(
+                [self.object],
+                actor=self.request.user,
+                reason=reason,
+                request=self.request,
+            )
         changes = []
         if self._old_role != self.object.role:
             old_role_label = dict(Role.choices).get(self._old_role, self._old_role)
@@ -717,6 +740,12 @@ def user_delete_view(request, pk):
         if request.user.pk not in active_admin_pks:
             return HttpResponseForbidden(_('Bu işlem için yetkiniz bulunmamaktadır.'))
         username = user.username
+        release_assigned_tickets(
+            [user],
+            actor=request.user,
+            reason='Atanan personel silindiği için atama kaldırıldı.',
+            request=request,
+        )
         user.delete()
         audit_log(request, AuditCategory.USER, f'Kullanıcı kalıcı silindi: {username}',
                   target=username)
@@ -746,6 +775,12 @@ def user_deactivate_view(request, pk):
         if user.is_active:
             user.is_active = False
             user.save(update_fields=['is_active'])
+            release_assigned_tickets(
+                [user],
+                actor=request.user,
+                reason='Atanan personel deaktif edildiği için atama kaldırıldı.',
+                request=request,
+            )
             audit_log(request, AuditCategory.USER,
                       f'Kullanıcı deaktif edildi: {user.username}', target=user)
             messages.success(request, f'"{user.username}" hesabı deaktif edildi.')
@@ -836,6 +871,12 @@ def user_bulk_action_view(request):
             if targets:
                 User.objects.filter(pk__in=target_pks).update(
                     is_active=False, session_revision=uuid.uuid4(),
+                )
+                release_assigned_tickets(
+                    targets,
+                    actor=request.user,
+                    reason='Atanan personel deaktif edildiği için atama kaldırıldı.',
+                    request=request,
                 )
                 for u in targets:
                     u.is_active = False
