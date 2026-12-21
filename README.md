@@ -101,7 +101,7 @@ Keep `DEBUG=False` and run the app behind a reverse proxy that serves HTTPS. In 
 
 | Variable | Value |
 | --- | --- |
-| `ALLOWED_HOSTS` | Your domain |
+| `ALLOWED_HOSTS` | Your domain and `localhost`, which the container health check uses, such as `dispatch.example.com,localhost` |
 | `CSRF_TRUSTED_ORIGINS` | Your address with the scheme, such as `https://dispatch.example.com` |
 | `TRUSTED_PROXIES` | The IP addresses your proxy connects from, so that the audit log and login lockout see the real client address |
 
