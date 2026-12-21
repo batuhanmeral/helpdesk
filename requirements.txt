@@ -3,7 +3,10 @@ django-axes==8.3.1
 psycopg2-binary==2.9.13
 python-dotenv==1.2.4
 openpyxl==3.1.5
-pillow==13.0.0
+# CVE-2026-137940: use the upstream fix from PR 10641 until a patched release ships.
+Pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz
+# Verify the archive version during installation and expose it to dependency scanners.
+Pillow==13.1.0.dev0
 weasyprint==70.0
 gunicorn==23.0.0
 whitenoise==6.12.0

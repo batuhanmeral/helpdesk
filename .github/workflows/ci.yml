@@ -68,8 +68,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      # WeasyPrint (PDF export) needs Pango at runtime.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0
+      - name: Install WeasyPrint runtime and Pillow build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpango-1.0-0 libpangoft2-1.0-0 build-essential libjpeg-dev zlib1g-dev libwebp-dev
       - run: pip install -r requirements.txt
       - run: python manage.py check
       # Production settings audit (DEBUG, SECURE_*, cookie flags, HSTS).

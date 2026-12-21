@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Runtime system libraries:
 #   libpq5                         -> psycopg2 (PostgreSQL)
 #   libpango / cairo / gdk-pixbuf  -> WeasyPrint PDF rendering
-#   libjpeg / zlib                 -> Pillow image handling
+#   libjpeg / zlib / libwebp       -> Pillow image handling
 #   gettext                        -> Django i18n (compilemessages)
 # The upgrade pulls Debian security fixes that the pinned base image does not
 # have yet (e.g. libzstd1 CVE-2026-124851).
@@ -25,6 +25,9 @@ RUN apt-get update && apt-get upgrade -y \
         libcairo2 \
         libffi8 \
         libjpeg62-turbo \
+        libwebp7 \
+        libwebpdemux2 \
+        libwebpmux3 \
         zlib1g \
         shared-mime-info \
         fonts-dejavu-core \
@@ -35,15 +38,17 @@ RUN apt-get update && apt-get upgrade -y \
 WORKDIR /app
 
 # Install Python deps first so the layer is cached across code changes.
-# build-essential + libpq-dev are only needed to compile wheels, then removed.
+# Remove the compiler and development headers after building the wheels.
 # pip itself is removed afterwards: the runtime never installs packages, and its
 # vendored libraries (urllib3, msgpack, setuptools) would ship known CVEs.
 COPY requirements.txt .
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential libpq-dev \
+RUN build_deps="build-essential libpq-dev libjpeg62-turbo-dev zlib1g-dev libwebp-dev" \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends $build_deps \
     && pip install -r requirements.txt \
     && pip uninstall -y pip \
-    && apt-get purge -y --auto-remove build-essential libpq-dev \
+    && apt-get purge -y --auto-remove $build_deps \
+    && python -c "from PIL import features; assert all(features.check(f) for f in ('jpg', 'zlib', 'webp'))" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY . .

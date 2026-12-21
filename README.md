@@ -74,6 +74,8 @@ docker compose exec web python manage.py createsuperuser
 
 Requires Python 3.13, PostgreSQL 17 and, for PDF export, the [system libraries of WeasyPrint](https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#installation).
 
+Pip builds Pillow from a [fixed upstream commit](https://github.com/python-pillow/Pillow/pull/10641) for CVE-2026-137940. Install a C compiler and the Python, JPEG, zlib and WebP development headers first. On Debian or Ubuntu, install `build-essential python3-dev libjpeg-dev zlib1g-dev libwebp-dev` and make sure the Python headers match your interpreter.
+
 ```sh
 git clone https://github.com/batuhanmeral/helpdesk.git
 cd helpdesk
