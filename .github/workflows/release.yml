@@ -40,14 +40,14 @@ jobs:
   ci:
     name: ci
     needs: validate
-    uses: ./.github/workflows/ci.yml
+    uses: $/.github/workflows/ci.yml
     permissions:
       contents: read
 
   security:
     name: security
     needs: validate
-    uses: ./.github/workflows/security.yml
+    uses: $/.github/workflows/security.yml
     permissions:
       contents: read
       security-events: write # Semgrep SARIF upload inside the called workflow

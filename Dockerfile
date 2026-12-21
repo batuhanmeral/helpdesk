@@ -57,6 +57,9 @@ USER appuser
 
 EXPOSE 8000
 
+HEALTHCHECK --interval=30s --timeout=5s --retries=5 --start-period=40s \
+    CMD ["curl", "--noproxy", "*", "-fsS", "http://localhost:8000/", "-o", "/dev/null"]
+
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["gunicorn", "config.wsgi:application", \
      "--bind", "0.0.0.0:8000", \
