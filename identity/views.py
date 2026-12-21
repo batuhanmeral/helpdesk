@@ -1,5 +1,6 @@
 import os
 import re
+import uuid
 
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.forms import PasswordChangeForm, SetPasswordForm
@@ -833,7 +834,9 @@ def user_bulk_action_view(request):
                 return HttpResponseForbidden(_('Bu işlem için yetkiniz bulunmamaktadır.'))
             count = len(targets)
             if targets:
-                User.objects.filter(pk__in=target_pks).update(is_active=False)
+                User.objects.filter(pk__in=target_pks).update(
+                    is_active=False, session_revision=uuid.uuid4(),
+                )
                 for u in targets:
                     u.is_active = False
                     audit_log(

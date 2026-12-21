@@ -1,4 +1,5 @@
 import hashlib
+import uuid
 
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
@@ -21,6 +22,8 @@ class Role(models.TextChoices):
 
 
 class User(AbstractUser):
+
+    session_revision = models.UUIDField(null=True, editable=False)
 
     avatar = models.ImageField(
         upload_to='avatars/',
@@ -68,6 +71,31 @@ class User(AbstractUser):
     def __str__(self):
         return f"{self.get_full_name() or self.username} ({self.get_role_display()})"
 
+    def _session_hash_with_revision(self, auth_hash):
+        # Keep existing sessions valid until the first access change.
+        if self.session_revision is None:
+            return auth_hash
+        return f'{auth_hash}:{self.session_revision.hex}'
+
+    def get_session_auth_hash(self):
+        return self._session_hash_with_revision(super().get_session_auth_hash())
+
+    def get_session_auth_fallback_hash(self):
+        for auth_hash in super().get_session_auth_fallback_hash():
+            yield self._session_hash_with_revision(auth_hash)
+
+    def _access_changed(self, update_fields):
+        fields = {'is_active', 'role', 'department_id'}
+        if update_fields is None:
+            # A stale full save must never restore an earlier session revision.
+            fields.add('session_revision')
+        else:
+            fields &= {'department_id' if name == 'department' else name for name in update_fields}
+        if not fields:
+            return False
+        access = {field: getattr(self, field) for field in fields}
+        return User.objects.filter(pk=self.pk).exclude(**access).exists()
+
     def save(self, *args, **kwargs):
         update_fields = kwargs.get('update_fields')
         if update_fields is not None:
@@ -81,6 +109,11 @@ class User(AbstractUser):
             self.is_staff = self.role == Role.ADMIN
             if update_fields is not None:
                 update_fields.add('is_staff')
+
+        if self.pk is not None and self._access_changed(update_fields):
+            self.session_revision = uuid.uuid4()
+            if update_fields is not None:
+                update_fields.add('session_revision')
 
         old_avatar = ''
         if self.pk is not None and (update_fields is None or 'avatar' in update_fields):
