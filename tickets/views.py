@@ -8,7 +8,8 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
-from django.views.generic import ListView, CreateView, DetailView, UpdateView, DeleteView, TemplateView
+from django.views.generic import ListView, CreateView, DetailView, UpdateView, TemplateView
+from config.deletion import AuditedDeleteView
 from identity.permissions import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from django.urls import reverse_lazy
 from django.http import FileResponse, Http404, HttpResponseForbidden, HttpResponseRedirect, JsonResponse
@@ -1534,7 +1535,7 @@ class TagUpdateView(AdminRequiredMixin, UpdateView):
         return response
 
 
-class TagDeleteView(AdminRequiredMixin, DeleteView):
+class TagDeleteView(AdminRequiredMixin, AuditedDeleteView):
     model = Tag
     template_name = 'tickets/tag_confirm_delete.html'
     success_url = reverse_lazy('tickets:tag_list')
@@ -1676,7 +1677,7 @@ class CannedResponseUpdateView(ManagerOrAdminRequiredMixin, CannedResponseFormMi
         return response
 
 
-class CannedResponseDeleteView(ManagerOrAdminRequiredMixin, DeleteView):
+class CannedResponseDeleteView(ManagerOrAdminRequiredMixin, AuditedDeleteView):
     model = CannedResponse
     template_name = 'tickets/canned_response_confirm_delete.html'
     context_object_name = 'canned_response'

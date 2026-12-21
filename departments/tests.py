@@ -1,5 +1,5 @@
 from html.parser import HTMLParser
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.contrib.messages import get_messages
 from django.contrib.messages.storage.fallback import FallbackStorage
@@ -482,3 +482,28 @@ class DepartmentAccessControlTests(TestCase):
         self.assertContains(resp, 'id="addPersonnelForm"')
         self.assertContains(resp, add_url)
         self.assertContains(resp, 'free_agent')
+
+
+class MembershipAuthorityTests(TestCase):
+    def test_revoked_manager_cannot_change_membership(self):
+        from departments.views import department_add_personnel
+
+        department = Department.objects.create(name='Support')
+        manager = User.objects.create_user(username='manager', role=Role.MANAGER, department=department)
+        member = User.objects.create_user(username='member', department=department)
+        agent = User.objects.create_user(username='agent', role=Role.AGENT)
+        User.objects.filter(pk=manager.pk).update(role=Role.EMPLOYEE)
+        for view, data, kwargs in (
+            (department_change_member_role, {'role': Role.AGENT}, {'user_pk': member.pk}),
+            (department_add_personnel, {'user_id': agent.pk}, {}),
+        ):
+            with self.subTest(view=view):
+                request = RequestFactory().post('/', data)
+                request.user = manager
+                request._messages = Mock()
+                response = view(request, pk=department.pk, **kwargs)
+                self.assertEqual(response.status_code, 403)
+        member.refresh_from_db()
+        agent.refresh_from_db()
+        self.assertEqual(member.role, Role.EMPLOYEE)
+        self.assertIsNone(agent.department_id)

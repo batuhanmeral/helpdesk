@@ -6,13 +6,14 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404, redirect
 from django.views.decorators.http import require_POST
-from django.views.generic import ListView, CreateView, DetailView, UpdateView, DeleteView
+from django.views.generic import ListView, CreateView, DetailView, UpdateView
 from django.urls import reverse_lazy
 from django.http import JsonResponse, HttpResponseForbidden
 from django.contrib import messages
 
 from identity.models import User, Role
 from identity.locking import lock_active_admins_and_target
+from config.deletion import AuditedDeleteView
 from identity.permissions import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from identity.validators import parse_pk
 from identity.audit import audit_log, AuditCategory
@@ -173,7 +174,7 @@ class DepartmentUpdateView(ManagerOrAdminRequiredMixin, UpdateView):
 
 
 # Departman silme — Sadece ADMIN
-class DepartmentDeleteView(AdminRequiredMixin, DeleteView):
+class DepartmentDeleteView(AdminRequiredMixin, AuditedDeleteView):
     model = Department
     template_name = 'departments/department_confirm_delete.html'
     context_object_name = 'department'
@@ -181,10 +182,9 @@ class DepartmentDeleteView(AdminRequiredMixin, DeleteView):
 
     def form_valid(self, form):
         department_name = self.object.name
-        with transaction.atomic():
-            response = super().form_valid(form)
-            audit_log(self.request, AuditCategory.DEPARTMENT,
-                      f'Departman silindi: {department_name}', target=department_name)
+        response = super().form_valid(form)
+        audit_log(self.request, AuditCategory.DEPARTMENT,
+                  f'Departman silindi: {department_name}', target=department_name)
         messages.success(self.request, f'"{department_name}" departmanı başarıyla silindi.')
         return response
 
@@ -280,7 +280,7 @@ class CategoryUpdateView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, Update
 
 
 # Kategori silme — Manager veya Admin
-class CategoryDeleteView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, DeleteView):
+class CategoryDeleteView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, AuditedDeleteView):
     model = Category
     template_name = 'departments/category_confirm_delete.html'
     context_object_name = 'category'
@@ -291,11 +291,10 @@ class CategoryDeleteView(ManagerOrAdminRequiredMixin, CategoryScopeMixin, Delete
     def form_valid(self, form):
         category_name = self.object.name
         dept = self.object.department
-        with transaction.atomic():
-            response = super().form_valid(form)
-            audit_log(self.request, AuditCategory.CATEGORY,
-                      f'Kategori silindi: {category_name}',
-                      target=category_name, department=dept)
+        response = super().form_valid(form)
+        audit_log(self.request, AuditCategory.CATEGORY,
+                  f'Kategori silindi: {category_name}',
+                  target=category_name, department=dept)
         messages.success(self.request, f'"{category_name}" kategorisi başarıyla silindi.')
         return response
 
@@ -307,18 +306,19 @@ def department_categories_api(request, pk):
     return JsonResponse(list(categories), safe=False)
 
 
+def _can_manage_members(actor, department):
+    return actor is not None and actor.is_active and (
+        actor.role == Role.ADMIN or (actor.role == Role.MANAGER and actor.department_id == department.pk)
+    )
+
+
 # Departmana personel ekleme — Admin veya departmanın yöneticisi
 @login_required
 @require_POST
 def department_add_personnel(request, pk):
     department = get_object_or_404(Department, pk=pk)
 
-    is_admin = request.user.role == Role.ADMIN
-    is_dept_manager = (
-        request.user.role == Role.MANAGER
-        and request.user.department_id == department.pk
-    )
-    if not (is_admin or is_dept_manager):
+    if not _can_manage_members(request.user, department):
         return HttpResponseForbidden('Bu departmana personel ekleme yetkiniz yok.')
 
     user_id = request.POST.get('user_id')
@@ -332,14 +332,15 @@ def department_add_personnel(request, pk):
         return redirect('departments:department_detail', pk=pk)
 
     with transaction.atomic():
-        try:
-            user = User.objects.select_for_update(of=('self',)).get(
-                pk=user_pk,
-                role=Role.AGENT,
-                department__isnull=True,
-                is_active=True,
-            )
-        except User.DoesNotExist:
+        members = {
+            member.pk: member for member in User.objects.select_for_update()
+            .filter(pk__in=[request.user.pk, user_pk]).order_by('pk')
+        }
+        actor = members.get(request.user.pk)
+        if not _can_manage_members(actor, department):
+            return HttpResponseForbidden('Bu departmana personel ekleme yetkiniz yok.')
+        user = members.get(user_pk)
+        if not user or not user.is_active or user.role != Role.AGENT or user.department_id is not None:
             messages.error(request, 'Seçilen kullanıcı uygun değil veya zaten bir departmana atanmış.')
             return redirect('departments:department_detail', pk=pk)
 
@@ -361,16 +362,13 @@ def department_add_personnel(request, pk):
 def department_change_member_role(request, pk, user_pk):
     department = get_object_or_404(Department, pk=pk)
 
-    is_admin = request.user.role == Role.ADMIN
-    is_dept_manager = (
-        request.user.role == Role.MANAGER
-        and request.user.department_id == department.pk
-    )
-    if not (is_admin or is_dept_manager):
+    if not _can_manage_members(request.user, department):
         return HttpResponseForbidden('Bu departmanda rol değiştirme yetkiniz yok.')
 
     with transaction.atomic():
-        active_admin_pks = lock_active_admins_and_target(user_pk)
+        active_admin_pks = lock_active_admins_and_target(user_pk, actor_pk=request.user.pk)
+        actor = User.objects.filter(pk=request.user.pk).first()
+        is_admin = request.user.pk in active_admin_pks
         target_user = get_object_or_404(
             User.objects.select_for_update(of=('self',)),
             pk=user_pk,
@@ -397,12 +395,15 @@ def department_change_member_role(request, pk, user_pk):
             messages.info(request, f'{target_user.get_full_name() or target_user.username} zaten bu rolde.')
             return redirect('departments:department_detail', pk=pk)
 
+        if request.user.is_admin and target_user.pk in active_admin_pks and len(active_admin_pks) <= 1:
+            messages.error(request, 'Sistemdeki son aktif adminin rolü değiştirilemez.')
+            return redirect('departments:department_detail', pk=pk)
+
         if target_user.role in (Role.MANAGER, Role.ADMIN) and not is_admin:
             return HttpResponseForbidden('Yönetici ve Admin rollerini sadece Admin değiştirebilir.')
 
-        if target_user.pk in active_admin_pks and len(active_admin_pks) <= 1:
-            messages.error(request, 'Sistemdeki son aktif adminin rolü değiştirilemez.')
-            return redirect('departments:department_detail', pk=pk)
+        if not _can_manage_members(actor, department):
+            return HttpResponseForbidden('Bu departmanda rol değiştirme yetkiniz yok.')
 
         old_role = target_user.get_role_display()
         target_user.role = new_role

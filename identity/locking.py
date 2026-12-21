@@ -23,12 +23,15 @@ def lock_username(username):
         lock_identity_key('identity.username', User.normalize_username(username))
 
 
-def lock_active_admins_and_target(target_pk):
+def lock_active_admins_and_target(target_pk, *, actor_pk=None):
     # Lock the target in the same order as bulk deactivation, even for a non-admin.
+    scope = Q(role=Role.ADMIN, is_active=True) | Q(pk=target_pk)
+    if actor_pk is not None:
+        scope |= Q(pk=actor_pk)
     rows = (
         User.objects
         .select_for_update(of=('self',))
-        .filter(Q(role=Role.ADMIN, is_active=True) | Q(pk=target_pk))
+        .filter(scope)
         .order_by('pk')
         .values_list('pk', 'role', 'is_active')
     )
