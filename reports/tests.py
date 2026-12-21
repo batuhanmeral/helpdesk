@@ -4,7 +4,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -19,7 +19,14 @@ from django.utils import translation
 
 from departments.models import Category, Department
 from identity.models import Role, User
-from reports.filters import ReportFilterForm
+from reports.filters import (
+    MAX_DAILY_RANGE_DAYS,
+    MAX_MONTHLY_RANGE_YEARS,
+    MAX_REPORT_DATE,
+    MAX_WEEKLY_RANGE_YEARS,
+    MIN_REPORT_DATE,
+    ReportFilterForm,
+)
 from tickets.models import Priority, Status, Ticket
 
 TZ = ZoneInfo('Europe/Istanbul')
@@ -453,3 +460,189 @@ class ReportSecurityAndBehaviorTests(TestCase):
         self.assertEqual(pdf_resp.status_code, 200)
         self.assertEqual(captured['rows'], [])
         self.assertEqual(captured['total'], 0)
+
+
+class ReportDateRangeAndPdfLimitTests(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = Department.objects.create(name='BT')
+        cls.manager = User.objects.create_user(
+            'mgr_limits', password='x', role=Role.MANAGER, department=cls.dept,
+        )
+        cls.employee = User.objects.create_user(
+            'emp_limits', password='x', role=Role.EMPLOYEE, department=cls.dept,
+        )
+        for idx in range(3):
+            Ticket.objects.create(
+                subject=f'Limit ticket {idx}',
+                message='x',
+                sender=cls.employee,
+                department=cls.dept,
+            )
+
+    def setUp(self):
+        self.client.force_login(self.manager)
+
+    def assert_dashboard_invalid(self, params):
+        response = self.client.get(reverse('reports:dashboard'), params)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context['filters_invalid'])
+        html = response.content.decode('utf-8')
+        self.assertIn('alert-danger', html)
+        return html
+
+    def assert_dashboard_valid(self, params):
+        response = self.client.get(reverse('reports:dashboard'), params)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context['filters_invalid'])
+        return response
+
+    def test_extreme_and_overflow_dates_return_200_with_error_alert(self):
+        self.assertEqual(MIN_REPORT_DATE, date(2000, 1, 1))
+        self.assertEqual(MAX_REPORT_DATE, date(2100, 12, 31))
+
+        html = self.assert_dashboard_invalid({
+            'date_from': '1000-01-01',
+            'date_to': '3500-12-31',
+            'granularity': 'day',
+        })
+        self.assertIn('2000-01-01', html)
+        self.assertIn('2100-12-31', html)
+
+        for params in (
+            {'date_to': '9999-12-31'},
+            {'date_from': '2025-01-01', 'date_to': '9999-12-31', 'granularity': 'month'},
+        ):
+            with self.subTest(params=params):
+                overflow_html = self.assert_dashboard_invalid(params)
+                self.assertIn('2100-12-31', overflow_html)
+
+    def test_reversed_dates_are_rejected(self):
+        html = self.assert_dashboard_invalid({
+            'date_from': '2026-03-10',
+            'date_to': '2026-03-09',
+        })
+        self.assertIn('Bitiş tarihi başlangıç tarihinden önce olamaz.', html)
+
+        self.assert_dashboard_valid({
+            'date_from': '2026-03-10',
+            'date_to': '2026-03-10',
+            'granularity': 'day',
+        })
+
+    def test_granularity_limits_at_and_just_over_boundary(self):
+        self.assertEqual(MAX_DAILY_RANGE_DAYS, 366)
+        self.assertEqual(MAX_WEEKLY_RANGE_YEARS, 5)
+        self.assertEqual(MAX_MONTHLY_RANGE_YEARS, 20)
+
+        daily_start = date(2024, 1, 1)
+        daily_at = daily_start + timedelta(days=MAX_DAILY_RANGE_DAYS)
+        daily_over = daily_at + timedelta(days=1)
+
+        valid_cases = [
+            {'date_from': daily_start.isoformat(), 'date_to': daily_at.isoformat(), 'granularity': 'day'},
+            {'date_from': '2020-01-01', 'date_to': '2025-01-01', 'granularity': 'week'},
+            {'date_from': '2020-02-29', 'date_to': '2025-02-28', 'granularity': 'week'},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-01', 'granularity': 'month'},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-01', 'granularity': ''},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-01'},
+        ]
+        for params in valid_cases:
+            with self.subTest(valid=params):
+                resp = self.assert_dashboard_valid(params)
+                base_query = resp.context['base_query']
+                csv_resp = self.client.get(f"{reverse('reports:export_csv')}?{base_query}")
+                self.assertEqual(csv_resp.status_code, 200)
+
+        invalid_cases = [
+            {'date_from': daily_start.isoformat(), 'date_to': daily_over.isoformat(), 'granularity': 'day'},
+            {'date_from': '2020-01-01', 'date_to': '2025-01-02', 'granularity': 'week'},
+            {'date_from': '2020-02-29', 'date_to': '2025-03-01', 'granularity': 'week'},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-02', 'granularity': 'month'},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-02', 'granularity': ''},
+            {'date_from': '2005-01-01', 'date_to': '2025-01-02'},
+        ]
+        for params in invalid_cases:
+            with self.subTest(invalid=params):
+                self.assert_dashboard_invalid(params)
+
+    def test_only_one_date_given(self):
+        for params in (
+            {'date_from': '2000-01-01'},
+            {'date_to': '2100-12-31'},
+            {'date_from': '2026-01-15', 'granularity': 'day'},
+            {'date_to': '2026-01-15', 'granularity': 'week'},
+        ):
+            with self.subTest(valid_single=params):
+                self.assert_dashboard_valid(params)
+
+        for params in (
+            {'date_from': '1999-12-31'},
+            {'date_to': '2101-01-01'},
+        ):
+            with self.subTest(invalid_single=params):
+                self.assert_dashboard_invalid(params)
+
+    def test_pdf_over_limit_redirects_with_query_and_never_calls_write_pdf(self):
+        params = {'status': Status.OPEN, 'date_from': '2020-01-01'}
+        expected_url = f"{reverse('reports:dashboard')}?status=OPEN&date_from=2020-01-01"
+
+        with (
+            patch('reports.views.PDF_MAX_ROWS', 2),
+            patch('reports.views.exports.ticket_export_rows') as mock_rows,
+            patch('reports.views.exports.write_pdf') as mock_write_pdf,
+        ):
+            response = self.client.get(reverse('reports:export_pdf'), params)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response['Location'], expected_url)
+        mock_rows.assert_not_called()
+        mock_write_pdf.assert_not_called()
+        msgs = [m.message for m in get_messages(response.wsgi_request)]
+        self.assertTrue(any('2' in m and 'CSV' in m and 'Excel' in m for m in msgs))
+
+    def test_pdf_at_exact_limit_succeeds(self):
+        with patch('reports.views.PDF_MAX_ROWS', 3):
+            response = self.client.get(reverse('reports:export_pdf'), {'status': Status.OPEN})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+
+    def test_csv_and_excel_are_not_limited_by_pdf_max_rows(self):
+        with patch('reports.views.PDF_MAX_ROWS', 2):
+            csv_resp = self.client.get(reverse('reports:export_csv'))
+            excel_resp = self.client.get(reverse('reports:export_excel'))
+
+        self.assertEqual(csv_resp.status_code, 200)
+        csv_rows = list(csv.reader(io.StringIO(csv_resp.content.decode('utf-8-sig'))))
+        self.assertEqual(len(csv_rows), 4)
+
+        self.assertEqual(excel_resp.status_code, 200)
+        ws = openpyxl.load_workbook(io.BytesIO(excel_resp.content)).active
+        self.assertEqual(ws.max_row, 4)
+
+    def test_new_messages_translate_to_english(self):
+        with translation.override('en'):
+            resp = self.client.get(
+                reverse('reports:dashboard'),
+                {'date_from': '2026-05-10', 'date_to': '2026-05-01'},
+                HTTP_ACCEPT_LANGUAGE='en',
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(
+                'End date cannot be earlier than start date.',
+                resp.content.decode('utf-8'),
+            )
+
+            with patch('reports.views.PDF_MAX_ROWS', 2):
+                pdf_resp = self.client.get(
+                    reverse('reports:export_pdf'),
+                    HTTP_ACCEPT_LANGUAGE='en',
+                )
+            self.assertEqual(pdf_resp.status_code, 302)
+            msgs = [m.message for m in get_messages(pdf_resp.wsgi_request)]
+            self.assertIn(
+                'PDF export supports at most 2 rows. Please narrow the filters or use CSV or Excel.',
+                msgs,
+            )

@@ -1775,3 +1775,30 @@ msgstr "You do not have permission to perform this action."
 #, python-format
 msgid "\"%(username)s\" kullanıcısının şifresi başarıyla güncellendi."
 msgstr "The password for \"%(username)s\" has been updated."
+
+#, python-format
+msgid "Tarih %(min_date)s ile %(max_date)s arasında olmalıdır."
+msgstr "Date must be between %(min_date)s and %(max_date)s."
+
+msgid "Bitiş tarihi başlangıç tarihinden önce olamaz."
+msgstr "End date cannot be earlier than start date."
+
+#, python-format
+msgid "Günlük görünümde tarih aralığı en fazla %(days)s gün olabilir."
+msgstr "Date range can be at most %(days)s days for daily granularity."
+
+#, python-format
+msgid "Haftalık görünümde tarih aralığı en fazla %(years)s yıl olabilir."
+msgstr "Date range can be at most %(years)s years for weekly granularity."
+
+#, python-format
+msgid "Aylık görünümde tarih aralığı en fazla %(years)s yıl olabilir."
+msgstr "Date range can be at most %(years)s years for monthly granularity."
+
+#, python-format
+msgid ""
+"PDF dışa aktarımı en fazla %(limit)s kayıt destekler. Lütfen filtreleri "
+"daraltın veya CSV ya da Excel kullanın."
+msgstr ""
+"PDF export supports at most %(limit)s rows. Please narrow the filters or "
+"use CSV or Excel."

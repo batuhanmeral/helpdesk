@@ -14,6 +14,8 @@ from . import exports
 from .dashboard import build_dashboard
 from .filters import ReportFilterForm
 
+PDF_MAX_ROWS = 1000
+
 
 class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
     template_name = 'reports/dashboard.html'
@@ -41,7 +43,13 @@ class ReportDashboardView(ManagerOrAdminRequiredMixin, TemplateView):
         return context
 
 
-def _export_rows(request):
+def _dashboard_redirect(request):
+    url = reverse('reports:dashboard')
+    query = request.GET.urlencode()
+    return redirect(f'{url}?{query}' if query else url)
+
+
+def _export_tickets(request):
     if request.user.role not in (Role.MANAGER, Role.ADMIN):
         return None, HttpResponseForbidden('Bu rapora erişim yetkiniz bulunmamaktadır.')
     form = ReportFilterForm(request.GET or None, user=request.user)
@@ -50,10 +58,14 @@ def _export_rows(request):
             request,
             _('Geçersiz filtre seçimi nedeniyle dışa aktarım yapılamadı.'),
         )
-        url = reverse('reports:dashboard')
-        query = request.GET.urlencode()
-        return None, redirect(f'{url}?{query}' if query else url)
-    tickets = form.apply(Ticket.objects.all(), request.user)
+        return None, _dashboard_redirect(request)
+    return form.apply(Ticket.objects.all(), request.user), None
+
+
+def _export_rows(request):
+    tickets, error_response = _export_tickets(request)
+    if error_response is not None:
+        return None, error_response
     return exports.ticket_export_rows(tickets), None
 
 
@@ -83,9 +95,19 @@ def export_excel(request):
 
 @login_required
 def export_pdf(request):
-    rows, error_response = _export_rows(request)
+    tickets, error_response = _export_tickets(request)
     if error_response is not None:
         return error_response
+    if tickets.count() > PDF_MAX_ROWS:
+        messages.error(
+            request,
+            _(
+                'PDF dışa aktarımı en fazla %(limit)s kayıt destekler. '
+                'Lütfen filtreleri daraltın veya CSV ya da Excel kullanın.'
+            ) % {'limit': PDF_MAX_ROWS},
+        )
+        return _dashboard_redirect(request)
+    rows = exports.ticket_export_rows(tickets)
     response = HttpResponse(content_type='application/pdf')
     response['Content-Disposition'] = 'attachment; filename="bilet_raporu.pdf"'
     exports.write_pdf(response, rows, base_url=request.build_absolute_uri('/'))
