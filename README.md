@@ -40,8 +40,6 @@ Targets count only working hours, Monday to Friday, 09:00 to 18:00 Istanbul time
 | Normal | 8 hours | 72 hours |
 | Low | 24 hours | 168 hours |
 
-Dispatch does not send email and does not take public holidays into account. Turkish is the default language, and notifications and some messages appear only in Turkish.
-
 ![Reports page with filters, target compliance, reopen rate, satisfaction ratings and ticket charts](docs/reports.png)
 
 ![Kanban board with tickets in the open, in progress, resolved and closed columns](docs/kanban.png)
@@ -57,8 +55,6 @@ Dispatch does not send email and does not take public holidays into account. Tur
 | Login protection | [django-axes](https://django-axes.readthedocs.io/) |
 | Static files | [WhiteNoise](https://whitenoise.readthedocs.io/) |
 | Containers | [Docker](https://www.docker.com/) |
-
-Bootstrap and Chart.js load from a CDN, so browsers need internet access.
 
 ## Getting started
 
