@@ -105,11 +105,12 @@ Keep `DEBUG=False` and run the app behind a reverse proxy that serves HTTPS. In 
 
 The proxy must overwrite the `X-Forwarded-Proto` header instead of passing on the client's value, and add the client address to `X-Forwarded-For`.
 
-Two commands need a scheduler such as cron. The first closes tickets that stay resolved for three days without an answer, and the second warns about tickets that have used 75% of their resolution time. Add `--dry-run` to see what they would do.
+Three commands need a scheduler such as cron. The first closes tickets that stay resolved for three days without an answer, and the second warns about tickets that have used 75% of their resolution time. Add `--dry-run` to these two to see what they would do. The third deletes expired sessions from the database.
 
 ```cron
 0 * * * * cd /path/to/helpdesk && docker compose exec -T web python manage.py auto_close_resolved
 5 * * * * cd /path/to/helpdesk && docker compose exec -T web python manage.py notify_sla_warnings
+30 3 * * * cd /path/to/helpdesk && docker compose exec -T web python manage.py clearsessions
 ```
 
 ## Tests
