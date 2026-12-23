@@ -1801,3 +1801,14 @@ msgstr ""
 
 msgid "Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin."
 msgstr "Too many failed password attempts. Please try again in 15 minutes."
+
+#, python-format
+msgid ""
+"Bu departmanda işlemde olan %(count)s bilet var. Departmanı silmek için "
+"önce bu biletleri başka bir departmana aktarın."
+msgstr ""
+"This department has %(count)s ticket(s) in progress. Transfer these tickets "
+"to another department before deleting the department."
+
+msgid "İşlemdeki biletleri görüntüle"
+msgstr "View tickets in progress"

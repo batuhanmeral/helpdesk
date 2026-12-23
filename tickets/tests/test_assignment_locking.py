@@ -3,14 +3,17 @@ import threading
 import time
 
 from django.apps import apps
+from django.contrib.messages import get_messages
 from django.db import connection, transaction
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
+from departments.models import Department
 from identity.locking import lock_active_admins_and_target, lock_active_user
-from identity.models import Role, User
+from identity.models import AuditLog, Role, User
 from tickets.assignments import release_assigned_tickets
-from tickets.models import Status, TicketActionType, TicketHistory
+from tickets.models import Status, Ticket, TicketActionType, TicketHistory
+from tickets.views import log_ticket_action
 
 from .factories import TicketFactoryMixin
 
@@ -115,6 +118,50 @@ class AssignmentLockingTests(TicketFactoryMixin, TransactionTestCase):
             thread, results = self.run_in_thread(ticket.auto_assign)
             thread.join(3)
             self.assertEqual(results, [second])
+
+    def test_department_delete_waits_for_a_running_take_and_is_refused(self):
+        ticket = self.create_ticket(self.sender, self.dept)
+        client = Client()
+        client.force_login(self.admin)
+        url = reverse('departments:department_delete', args=[self.dept.pk])
+
+        def delete_department():
+            resp = client.post(url)
+            return (
+                resp.status_code,
+                resp.headers.get('Location'),
+                [m.message for m in get_messages(resp.wsgi_request)],
+            )
+
+        with transaction.atomic():
+            agent = lock_active_user(self.agent.pk)
+            locked_ticket = Ticket.objects.select_for_update(of=('self',)).get(pk=ticket.pk)
+            locked_ticket.take_into_process(agent)
+            thread, results = self.run_in_thread(delete_department)
+            time.sleep(0.5)
+            self.assertEqual(results, [], 'the deletion did not wait for the running ticket take')
+            log_ticket_action(
+                locked_ticket, agent, 'Taken', action_type=TicketActionType.TAKEN,
+            )
+        thread.join(10)
+
+        self.assertEqual(len(results), 1)
+        self.assertIsInstance(results[0], tuple)
+        status_code, location, msgs = results[0]
+        self.assertEqual(status_code, 302)
+        self.assertEqual(location, url)
+        self.assertEqual(len(msgs), 1)
+        self.assertTrue(Department.objects.filter(pk=self.dept.pk).exists())
+        ticket.refresh_from_db()
+        self.assertEqual(
+            (ticket.status, ticket.assigned_to_id, ticket.department_id),
+            (Status.IN_PROGRESS, self.agent.pk, self.dept.pk),
+        )
+        self.agent.refresh_from_db()
+        self.assertEqual(self.agent.department_id, self.dept.pk)
+        self.assertFalse(
+            AuditLog.objects.filter(category=AuditLog.Category.DEPARTMENT).exists()
+        )
 
 
 class OrphanedTicketMigrationTests(TicketFactoryMixin, TestCase):

@@ -8,10 +8,12 @@ from django.db import DatabaseError, connection
 from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from django.utils import translation
 
 from departments.models import Category, Department
 from departments.views import department_change_member_role
 from identity.models import AuditLog, Role, User
+from tickets.models import Status, Ticket
 
 
 class DepartmentAccessControlTests(TestCase):
@@ -507,3 +509,225 @@ class MembershipAuthorityTests(TestCase):
         agent.refresh_from_db()
         self.assertEqual(member.role, Role.EMPLOYEE)
         self.assertIsNone(agent.department_id)
+
+
+class DepartmentDeletionTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(name='Destek', description='Support')
+        self.other_dept = Department.objects.create(name='Finans', description='Finance')
+        self.admin = User.objects.create_user(
+            username='del_admin',
+            password='StrongPassword!23',
+            role=Role.ADMIN,
+        )
+        self.sender = User.objects.create_user(
+            username='del_sender',
+            password='StrongPassword!23',
+            role=Role.EMPLOYEE,
+        )
+        self.agent = User.objects.create_user(
+            username='del_agent',
+            password='StrongPassword!23',
+            role=Role.AGENT,
+            department=self.dept,
+        )
+        self.client.force_login(self.admin)
+
+    def _main_submit_buttons(self, html):
+        class MainButtonParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_main = False
+                self.submit_buttons = []
+
+            def handle_starttag(self, tag, attrs):
+                attr_dict = dict(attrs)
+                if tag == 'main':
+                    self.in_main = True
+                elif self.in_main and tag == 'button' and attr_dict.get('type') == 'submit':
+                    self.submit_buttons.append(attr_dict)
+
+            def handle_endtag(self, tag):
+                if tag == 'main':
+                    self.in_main = False
+
+        parser = MainButtonParser()
+        parser.feed(html)
+        return parser.submit_buttons
+
+    def test_deletion_refused_with_in_progress_ticket(self):
+        ticket = Ticket.objects.create(
+            subject='Aktif bilet',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            assigned_to=self.agent,
+            status=Status.IN_PROGRESS,
+        )
+        Ticket.objects.create(
+            subject='Acik bilet',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            status=Status.OPEN,
+        )
+        delete_url = reverse('departments:department_delete', kwargs={'pk': self.dept.pk})
+        expected_msg = (
+            'Bu departmanda işlemde olan 1 bilet var. '
+            'Departmanı silmek için önce bu biletleri başka bir departmana aktarın.'
+        )
+        expected_link = (
+            f"{reverse('tickets:ticket_list')}?department={self.dept.pk}&status={Status.IN_PROGRESS}"
+        )
+
+        get_resp = self.client.get(delete_url)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.context['in_progress_count'], 1)
+        self.assertContains(get_resp, expected_msg)
+        self.assertContains(get_resp, f'href="{expected_link}"')
+        self.assertNotContains(get_resp, 'Evet, Sil')
+        self.assertEqual(self._main_submit_buttons(get_resp.content.decode()), [])
+
+        list_resp = self.client.get(expected_link)
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertEqual(list(list_resp.context['tickets']), [ticket])
+
+        audit_before = AuditLog.objects.count()
+        post_resp = self.client.post(delete_url)
+        msgs = [m.message for m in get_messages(post_resp.wsgi_request)]
+        self.assertIn(expected_msg, msgs)
+        self.assertRedirects(post_resp, delete_url)
+
+        self.assertTrue(Department.objects.filter(pk=self.dept.pk, name='Destek').exists())
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.department, self.dept)
+        self.assertEqual(ticket.status, Status.IN_PROGRESS)
+        self.assertEqual(ticket.assigned_to, self.agent)
+        self.agent.refresh_from_db()
+        self.assertEqual(self.agent.department, self.dept)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+    def test_deletion_succeeds_with_open_resolved_and_closed_tickets(self):
+        open_ticket = Ticket.objects.create(
+            subject='Acik',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            status=Status.OPEN,
+        )
+        resolved_ticket = Ticket.objects.create(
+            subject='Cozuldu',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            assigned_to=self.agent,
+            status=Status.RESOLVED,
+        )
+        closed_ticket = Ticket.objects.create(
+            subject='Kapandi',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            assigned_to=self.agent,
+            status=Status.CLOSED,
+        )
+        dept_pk = self.dept.pk
+        delete_url = reverse('departments:department_delete', kwargs={'pk': dept_pk})
+
+        get_resp = self.client.get(delete_url)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.context['in_progress_count'], 0)
+        self.assertContains(get_resp, 'Evet, Sil')
+        self.assertEqual(len(self._main_submit_buttons(get_resp.content.decode())), 1)
+
+        post_resp = self.client.post(delete_url)
+        self.assertRedirects(post_resp, reverse('departments:department_list'))
+        self.assertFalse(Department.objects.filter(pk=dept_pk).exists())
+
+        for item, expected_status in (
+            (open_ticket, Status.OPEN),
+            (resolved_ticket, Status.RESOLVED),
+            (closed_ticket, Status.CLOSED),
+        ):
+            item.refresh_from_db()
+            self.assertIsNone(item.department_id)
+            self.assertEqual(item.status, expected_status)
+
+        self.agent.refresh_from_db()
+        self.assertIsNone(self.agent.department_id)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                category=AuditLog.Category.DEPARTMENT,
+                action__contains='Destek',
+            ).exists()
+        )
+
+    def test_deletion_succeeds_after_ticket_was_transferred_to_another_department(self):
+        ticket = Ticket.objects.create(
+            subject='Aktarilacak bilet',
+            message='Detay',
+            sender=self.sender,
+            department=self.dept,
+            assigned_to=self.agent,
+            status=Status.IN_PROGRESS,
+        )
+        dept_pk = self.dept.pk
+        transfer_resp = self.client.post(
+            reverse('tickets:ticket_transfer', args=[ticket.pk]),
+            {'department': self.other_dept.pk},
+        )
+        self.assertEqual(transfer_resp.status_code, 302)
+
+        delete_url = reverse('departments:department_delete', kwargs={'pk': dept_pk})
+        post_resp = self.client.post(delete_url)
+        self.assertRedirects(post_resp, reverse('departments:department_list'))
+        self.assertFalse(Department.objects.filter(pk=dept_pk).exists())
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.department, self.other_dept)
+
+    def test_other_department_in_progress_ticket_does_not_block_deletion(self):
+        other_agent = User.objects.create_user(
+            username='other_agent',
+            password='StrongPassword!23',
+            role=Role.AGENT,
+            department=self.other_dept,
+        )
+        other_ticket = Ticket.objects.create(
+            subject='Diger departman aktif bileti',
+            message='Detay',
+            sender=self.sender,
+            department=self.other_dept,
+            assigned_to=other_agent,
+            status=Status.IN_PROGRESS,
+        )
+        dept_pk = self.dept.pk
+        delete_url = reverse('departments:department_delete', kwargs={'pk': dept_pk})
+
+        get_resp = self.client.get(delete_url)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.context['in_progress_count'], 0)
+        self.assertContains(get_resp, 'Evet, Sil')
+
+        post_resp = self.client.post(delete_url)
+        self.assertRedirects(post_resp, reverse('departments:department_list'))
+        self.assertFalse(Department.objects.filter(pk=dept_pk).exists())
+        self.assertTrue(Department.objects.filter(pk=self.other_dept.pk).exists())
+        other_ticket.refresh_from_db()
+        self.assertEqual(other_ticket.department, self.other_dept)
+        self.assertEqual(other_ticket.status, Status.IN_PROGRESS)
+        self.assertEqual(other_ticket.assigned_to, other_agent)
+
+    def test_department_delete_strings_have_compiled_english_translations(self):
+        with translation.override('en'):
+            self.assertEqual(
+                translation.gettext(
+                    'Bu departmanda işlemde olan %(count)s bilet var. '
+                    'Departmanı silmek için önce bu biletleri başka bir departmana aktarın.'
+                ) % {'count': 2},
+                'This department has 2 ticket(s) in progress. '
+                'Transfer these tickets to another department before deleting the department.',
+            )
+            self.assertEqual(
+                translation.gettext('İşlemdeki biletleri görüntüle'),
+                'View tickets in progress',
+            )

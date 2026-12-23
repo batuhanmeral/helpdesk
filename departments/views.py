@@ -8,6 +8,7 @@ from django.shortcuts import get_object_or_404, redirect
 from django.views.decorators.http import require_POST
 from django.views.generic import ListView, CreateView, DetailView, UpdateView
 from django.urls import reverse_lazy
+from django.utils.translation import gettext as _
 from django.http import JsonResponse, HttpResponseForbidden
 from django.contrib import messages
 
@@ -18,6 +19,7 @@ from identity.permissions import AdminRequiredMixin, ManagerOrAdminRequiredMixin
 from identity.validators import parse_pk
 from identity.audit import audit_log, AuditCategory
 from tickets.assignments import release_assigned_tickets
+from tickets.models import Status, Ticket
 
 from .models import Department, Category
 
@@ -181,7 +183,48 @@ class DepartmentDeleteView(AdminRequiredMixin, AuditedDeleteView):
     context_object_name = 'department'
     success_url = reverse_lazy('departments:department_list')
 
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['in_progress_count'] = self.object.tickets.filter(
+            status=Status.IN_PROGRESS,
+        ).count()
+        return context
+
     def form_valid(self, form):
+        # Other transactions lock user, then ticket, and then reference the
+        # department through the audit log, so another order can deadlock.
+        list(
+            User.objects
+            .select_for_update(of=('self',), no_key=True)
+            .filter(department_id=self.object.pk)
+            .order_by('pk')
+            .values_list('pk', flat=True)
+        )
+        list(
+            Ticket.objects
+            .select_for_update(of=('self',))
+            .filter(department_id=self.object.pk)
+            .order_by('pk')
+            .values_list('pk', flat=True)
+        )
+        self.object = get_object_or_404(
+            Department.objects.select_for_update(of=('self',)),
+            pk=self.object.pk,
+        )
+        in_progress_count = Ticket.objects.filter(
+            department_id=self.object.pk,
+            status=Status.IN_PROGRESS,
+        ).count()
+        if in_progress_count:
+            messages.error(
+                self.request,
+                _(
+                    'Bu departmanda işlemde olan %(count)s bilet var. '
+                    'Departmanı silmek için önce bu biletleri başka bir departmana aktarın.'
+                ) % {'count': in_progress_count},
+            )
+            return redirect('departments:department_delete', pk=self.object.pk)
+
         department_name = self.object.name
         response = super().form_valid(form)
         audit_log(self.request, AuditCategory.DEPARTMENT,
