@@ -7,9 +7,11 @@ from unittest.mock import patch
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
+from django.http import HttpResponse
 from django.test import TestCase, override_settings
 from django.urls import clear_url_caches, reverse
 
+from config.middleware import NeverCacheMiddleware
 import config.urls as config_urls
 from identity.models import Role, User
 
@@ -312,3 +314,49 @@ class UserAvatarAndMediaServingTests(TestCase):
                 resp2 = self.client.post(reverse('identity:user_delete', kwargs={'pk': u2.pk}))
                 self.assertEqual(resp2.status_code, 302)
             self.assertFalse(storage.exists(shared_name))
+
+    def test_dynamic_pages_have_no_store_and_avatar_keeps_own_cache_control(self):
+        self.client.logout()
+        login_resp = self.client.get(reverse('identity:login'))
+        self.assertEqual(login_resp.status_code, 200)
+        self.assertIn('no-store', login_resp.headers.get('Cache-Control', ''))
+
+        self.client.force_login(self.owner)
+        profile_resp = self.client.get(reverse('identity:profile'))
+        self.assertEqual(profile_resp.status_code, 200)
+        self.assertIn('no-store', profile_resp.headers.get('Cache-Control', ''))
+
+        home_resp = self.client.get(reverse('home'))
+        self.assertEqual(home_resp.status_code, 200)
+        self.assertIn('no-store', home_resp.headers.get('Cache-Control', ''))
+
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            self.owner.avatar.save(
+                'cached.png', SimpleUploadedFile('cached.png', _make_image_bytes('PNG')), save=True,
+            )
+            avatar_resp = self.client.get(self.avatar_url)
+            b''.join(avatar_resp.streaming_content)
+            self.assertEqual(avatar_resp.status_code, 200)
+            self.assertEqual(avatar_resp.headers.get('Cache-Control'), 'private, max-age=300')
+
+    def test_never_cache_middleware_sits_after_whitenoise_and_never_reads_request_user(self):
+        mw = settings.MIDDLEWARE
+        wn_idx = mw.index('whitenoise.middleware.WhiteNoiseMiddleware')
+        self.assertEqual(mw[wn_idx + 1], 'config.middleware.NeverCacheMiddleware')
+
+        class UserAccessForbiddenRequest:
+            @property
+            def user(self):
+                raise AssertionError('NeverCacheMiddleware must not access request.user')
+
+        req = UserAccessForbiddenRequest()
+        dynamic_mw = NeverCacheMiddleware(lambda _r: HttpResponse('ok'))
+        dynamic_resp = dynamic_mw(req)
+        self.assertIn('no-store', dynamic_resp.headers.get('Cache-Control', ''))
+
+        custom_mw = NeverCacheMiddleware(
+            lambda _r: HttpResponse('img', headers={'Cache-Control': 'private, max-age=300'}),
+        )
+        custom_resp = custom_mw(req)
+        self.assertEqual(custom_resp.headers.get('Cache-Control'), 'private, max-age=300')
+        self.assertFalse(custom_resp.has_header('Expires'))
