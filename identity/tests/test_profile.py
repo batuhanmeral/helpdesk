@@ -292,7 +292,7 @@ class ProfileUpdateTests(TestCase):
         self.assertEqual(resp.status_code, 302)
         # Both lock_active_admins_and_target and get_object lock inside the transaction.
         self.assertEqual(len(in_atomic), 2)
-        self.assertTrue(all(flag and kw == {'of': ('self',)} for flag, kw in in_atomic))
+        self.assertTrue(all(flag and kw == {'of': ('self',), 'no_key': True} for flag, kw in in_atomic))
         self.assertEqual(len(seen_update_fields), 1)
         self.assertIsNotNone(seen_update_fields[0])
         self.assertNotIn('password', seen_update_fields[0])

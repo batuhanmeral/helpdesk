@@ -450,7 +450,7 @@ class AdminPasswordResetFormsAuditAndStaffTests(TestCase):
                 patch('identity.views.audit_log', side_effect=record_audit):
             deact_resp = self.client.post(bulk_url, {'action': 'deactivate', 'user_ids': reversed_ids})
         self.assertEqual(deact_resp.status_code, 302)
-        self.assertEqual(in_atomic, [(True, {'of': ('self',)})])
+        self.assertEqual(in_atomic, [(True, {'of': ('self',), 'no_key': True})])
         self.assertEqual(recorded_targets, expected_pks)
 
         deact_logs = list(AuditLog.objects.filter(category=AuditLog.Category.USER))

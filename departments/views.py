@@ -371,7 +371,7 @@ def department_change_member_role(request, pk, user_pk):
         actor = User.objects.filter(pk=request.user.pk).first()
         is_admin = request.user.pk in active_admin_pks
         target_user = get_object_or_404(
-            User.objects.select_for_update(of=('self',)),
+            User.objects.select_for_update(of=('self',), no_key=True),
             pk=user_pk,
             department=department,
         )

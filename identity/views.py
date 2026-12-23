@@ -356,7 +356,7 @@ def profile_delete_view(request):
 
     with transaction.atomic():
         active_admin_pks = lock_active_admins_and_target(request.user.pk)
-        user = User.objects.select_for_update(of=('self',)).get(pk=request.user.pk)
+        user = User.objects.select_for_update(of=('self',), no_key=True).get(pk=request.user.pk)
         if not password or not user.check_password(password):
             messages.error(request, _('Mevcut şifreniz hatalı.'))
             return redirect('identity:profile')
@@ -583,7 +583,7 @@ class UserUpdateView(permissions.AdminRequiredMixin, UpdateView):
 
     def get_queryset(self):
         if self.request.method == 'POST':
-            return User.objects.select_for_update(of=('self',))
+            return User.objects.select_for_update(of=('self',), no_key=True)
         return User.objects.all()
 
     def get_success_url(self):
@@ -727,7 +727,7 @@ def user_delete_view(request, pk):
 
     with transaction.atomic():
         active_admin_pks = lock_active_admins_and_target(pk)
-        user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=pk)
+        user = get_object_or_404(User.objects.select_for_update(of=('self',), no_key=True), pk=pk)
 
         if user == request.user:
             messages.warning(request, 'Kendi hesabınızı silemezsiniz.')
@@ -762,7 +762,7 @@ def user_deactivate_view(request, pk):
 
     with transaction.atomic():
         active_admin_pks = lock_active_admins_and_target(pk)
-        user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=pk)
+        user = get_object_or_404(User.objects.select_for_update(of=('self',), no_key=True), pk=pk)
         if user == request.user:
             messages.warning(request, 'Kendi hesabınızı deaktif edemezsiniz.')
             return redirect('identity:user_detail', pk=pk)
@@ -851,7 +851,7 @@ def user_bulk_action_view(request):
         with transaction.atomic():
             locked_users = list(
                 User.objects
-                .select_for_update(of=('self',))
+                .select_for_update(of=('self',), no_key=True)
                 .filter(
                     Q(role=Role.ADMIN, is_active=True)
                     | Q(pk__in=user_ids, is_active=True)

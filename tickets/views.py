@@ -25,6 +25,7 @@ from .models import (
 from notifications.models import Notification
 from identity.models import Role, User as UserModel
 from identity.audit import audit_log, AuditCategory
+from identity.locking import lock_active_user
 
 
 def _valid_id(value):
@@ -599,6 +600,10 @@ def ticket_take_view(request, pk):
     if user.role not in (Role.AGENT, Role.MANAGER):
         return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
 
+    user = lock_active_user(user.pk)
+    if user is None or user.role not in (Role.AGENT, Role.MANAGER):
+        return HttpResponseForbidden('Bu işlem için yetkiniz bulunmamaktadır.')
+
     ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
     if not _same_department(user, ticket):
@@ -632,8 +637,12 @@ def ticket_take_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_assign_view(request, pk):
-    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
+    personnel_id = request.POST.get('personnel_id', '')
+    target = None
+    if user.role in (Role.MANAGER, Role.ADMIN) and _valid_id(personnel_id):
+        target = lock_active_user(personnel_id)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
     is_admin = (user.role == Role.ADMIN)
     is_dept_manager = (
@@ -650,8 +659,6 @@ def ticket_assign_view(request, pk):
     if not ticket.department_id:
         messages.error(request, 'Bu biletin bir departmanı yok; önce transfer edin.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
-
-    personnel_id = request.POST.get('personnel_id', '')
 
     if not personnel_id:
         old_assignee = ticket.assigned_to
@@ -672,9 +679,7 @@ def ticket_assign_view(request, pk):
         messages.success(request, f'Bilet #{ticket.pk} ataması kaldırıldı.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
-    try:
-        target = UserModel.objects.get(pk=personnel_id, is_active=True)
-    except (UserModel.DoesNotExist, ValueError):
+    if target is None:
         messages.error(request, 'Geçersiz personel.')
         return redirect('tickets:ticket_detail', pk=ticket.pk)
 
@@ -1063,6 +1068,12 @@ def ticket_confirm_resolution_view(request, pk):
 @require_POST
 @transaction.atomic
 def ticket_reject_resolution_view(request, pk):
+    # The ticket goes back to its assignee, so that account must not change meanwhile.
+    assignee_id = Ticket.objects.filter(
+        pk=pk, sender=request.user, status=Status.RESOLVED,
+    ).values_list('assigned_to_id', flat=True).first()
+    if assignee_id:
+        lock_active_user(assignee_id)
     ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
 
@@ -1450,12 +1461,17 @@ def ticket_change_status_view(request, pk):
     if request.method != 'POST':
         return JsonResponse({'ok': False, 'error': 'Sadece POST.'}, status=405)
 
-    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
     user = request.user
     target = request.POST.get('status', '')
 
     if target not in dict(Status.choices):
         return JsonResponse({'ok': False, 'error': 'Geçersiz durum.'}, status=400)
+
+    if target == Status.IN_PROGRESS:
+        user = lock_active_user(user.pk)
+        if user is None:
+            return JsonResponse({'ok': False, 'error': 'Hesabınız aktif değil.'}, status=403)
+    ticket = get_object_or_404(Ticket.objects.select_for_update(of=('self',)), pk=pk)
 
     if target == Status.IN_PROGRESS and ticket.status == Status.OPEN:
         if user.role not in (Role.AGENT, Role.MANAGER) or not _same_department(user, ticket):

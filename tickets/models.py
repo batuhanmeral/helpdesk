@@ -388,7 +388,7 @@ class Ticket(models.Model):
         if not self.department_id:
             return None
         with transaction.atomic():
-            dept = Department.objects.select_for_update().get(pk=self.department_id)
+            dept = Department.objects.select_for_update(no_key=True).get(pk=self.department_id)
             if not dept.auto_assign_enabled:
                 return None
             agents = list(
@@ -402,15 +402,19 @@ class Ticket(models.Model):
                 .order_by('pk')
             )
             agents = [a for a in agents if a.active_load < MAX_ACTIVE_TICKETS_PER_AGENT]
-            if not agents:
-                return None
-            min_load = min(a.active_load for a in agents)
-            candidates = [a for a in agents if a.active_load == min_load]
             last_id = dept.last_auto_assigned_id
-            personnel = next(
-                (a for a in candidates if last_id is not None and a.pk > last_id),
-                candidates[0],
-            )
+            agents.sort(key=lambda a: (a.active_load, last_id is None or a.pk <= last_id, a.pk))
+            # Skip an account that is being changed right now. A transfer already holds
+            # the ticket here, so waiting for a user row could deadlock.
+            personnel = next(filter(None, (
+                User.objects
+                .select_for_update(of=('self',), no_key=True, skip_locked=True)
+                .filter(pk=a.pk, department_id=dept.pk, role=Role.AGENT, is_active=True)
+                .first()
+                for a in agents
+            )), None)
+            if personnel is None:
+                return None
             self.take_into_process(personnel)
             dept.last_auto_assigned = personnel
             dept.save(update_fields=['last_auto_assigned', 'updated_at'])
