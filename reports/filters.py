@@ -13,7 +13,6 @@ MIN_REPORT_DATE = date(2000, 1, 1)
 MAX_REPORT_DATE = date(2100, 12, 31)
 MAX_DAILY_RANGE_DAYS = 366
 MAX_WEEKLY_RANGE_YEARS = 5
-MAX_MONTHLY_RANGE_YEARS = 20
 
 GRANULARITY_CHOICES = [
     ('day', 'Günlük'),
@@ -119,7 +118,8 @@ class ReportFilterForm(forms.Form):
                     _('Bitiş tarihi başlangıç tarihinden önce olamaz.'),
                 )
             if 'granularity' not in self.errors:
-                granularity = cleaned_data.get('granularity') or 'month'
+                # Exports send no granularity. Monthly charts stay small within the date bounds.
+                granularity = cleaned_data.get('granularity')
                 if granularity == 'day' and (date_to - date_from).days > MAX_DAILY_RANGE_DAYS:
                     raise forms.ValidationError(
                         _('Günlük görünümde tarih aralığı en fazla %(days)s gün olabilir.'),
@@ -129,11 +129,6 @@ class ReportFilterForm(forms.Form):
                     raise forms.ValidationError(
                         _('Haftalık görünümde tarih aralığı en fazla %(years)s yıl olabilir.'),
                         params={'years': MAX_WEEKLY_RANGE_YEARS},
-                    )
-                if granularity == 'month' and date_to > _add_years(date_from, MAX_MONTHLY_RANGE_YEARS):
-                    raise forms.ValidationError(
-                        _('Aylık görünümde tarih aralığı en fazla %(years)s yıl olabilir.'),
-                        params={'years': MAX_MONTHLY_RANGE_YEARS},
                     )
         return cleaned_data
 

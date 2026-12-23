@@ -21,7 +21,6 @@ from departments.models import Category, Department
 from identity.models import Role, User
 from reports.filters import (
     MAX_DAILY_RANGE_DAYS,
-    MAX_MONTHLY_RANGE_YEARS,
     MAX_REPORT_DATE,
     MAX_WEEKLY_RANGE_YEARS,
     MIN_REPORT_DATE,
@@ -534,7 +533,6 @@ class ReportDateRangeAndPdfLimitTests(TestCase):
     def test_granularity_limits_at_and_just_over_boundary(self):
         self.assertEqual(MAX_DAILY_RANGE_DAYS, 366)
         self.assertEqual(MAX_WEEKLY_RANGE_YEARS, 5)
-        self.assertEqual(MAX_MONTHLY_RANGE_YEARS, 20)
 
         daily_start = date(2024, 1, 1)
         daily_at = daily_start + timedelta(days=MAX_DAILY_RANGE_DAYS)
@@ -544,9 +542,9 @@ class ReportDateRangeAndPdfLimitTests(TestCase):
             {'date_from': daily_start.isoformat(), 'date_to': daily_at.isoformat(), 'granularity': 'day'},
             {'date_from': '2020-01-01', 'date_to': '2025-01-01', 'granularity': 'week'},
             {'date_from': '2020-02-29', 'date_to': '2025-02-28', 'granularity': 'week'},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-01', 'granularity': 'month'},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-01', 'granularity': ''},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-01'},
+            {'date_from': '2000-01-01', 'date_to': '2100-12-31', 'granularity': 'month'},
+            {'date_from': '2000-01-01', 'date_to': '2100-12-31', 'granularity': ''},
+            {'date_from': '2000-01-01', 'date_to': '2100-12-31'},
         ]
         for params in valid_cases:
             with self.subTest(valid=params):
@@ -559,9 +557,6 @@ class ReportDateRangeAndPdfLimitTests(TestCase):
             {'date_from': daily_start.isoformat(), 'date_to': daily_over.isoformat(), 'granularity': 'day'},
             {'date_from': '2020-01-01', 'date_to': '2025-01-02', 'granularity': 'week'},
             {'date_from': '2020-02-29', 'date_to': '2025-03-01', 'granularity': 'week'},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-02', 'granularity': 'month'},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-02', 'granularity': ''},
-            {'date_from': '2005-01-01', 'date_to': '2025-01-02'},
         ]
         for params in invalid_cases:
             with self.subTest(invalid=params):
