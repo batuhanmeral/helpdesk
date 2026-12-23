@@ -456,6 +456,93 @@ class RejectResolutionAssigneeTests(TicketFactoryMixin, TestCase):
                 )
                 self.assertEqual(history_types, [TicketActionType.RESOLUTION_REJECTED])
 
+    def test_reject_resolution_returns_to_open_when_staff_and_ticket_have_no_department(self):
+        for role in (Role.AGENT, Role.MANAGER):
+            with self.subTest(role=role):
+                temp_dept = self.create_department(f'Silinecek_{role}')
+                assignee = self.create_user(f'deptsiz_{role.lower()}', role, temp_dept)
+                ticket = self.create_ticket(self.sender, temp_dept)
+                ticket.take_into_process(assignee)
+                ticket.mark_resolved('Cozuldu')
+
+                temp_dept.delete()
+                ticket.refresh_from_db()
+                assignee.refresh_from_db()
+                self.assertIsNone(ticket.department_id)
+                self.assertIsNone(assignee.department_id)
+
+                self.client.force_login(self.sender)
+                resp = self.client.post(
+                    reverse('tickets:ticket_reject_resolution', args=[ticket.pk]),
+                    {'reason': 'Sorun devam ediyor'},
+                )
+                self.assertEqual(resp.status_code, 302)
+                ticket.refresh_from_db()
+                self.assertEqual(ticket.status, Status.OPEN)
+                self.assertIsNone(ticket.assigned_to_id)
+                self.assertEqual(ticket.reopen_count, 1)
+                self.assertFalse(ticket.resolution_confirmed)
+                self.assertIsNone(ticket.resolved_at)
+
+                flash = [m.message for m in get_messages(resp.wsgi_request)]
+                self.assertTrue(any('atama bekliyor' in m for m in flash))
+                history_types = list(
+                    ticket.history.order_by('created_at', 'pk').values_list('action_type', flat=True)
+                )
+                self.assertEqual(
+                    history_types,
+                    [TicketActionType.RESOLUTION_REJECTED, TicketActionType.UNASSIGNED],
+                )
+
+    def test_reject_resolution_keeps_admin_assignee_when_ticket_has_no_department(self):
+        temp_dept = self.create_department('Silinecek_Admin')
+        admin_assignee = self.create_user('deptsiz_admin', Role.ADMIN, None)
+        ticket = self.create_ticket(self.sender, temp_dept)
+        ticket.take_into_process(admin_assignee)
+        ticket.mark_resolved('Cozuldu')
+
+        temp_dept.delete()
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.department_id)
+
+        self.client.force_login(self.sender)
+        resp = self.client.post(
+            reverse('tickets:ticket_reject_resolution', args=[ticket.pk]),
+            {'reason': 'Tekrar kontrol edin'},
+        )
+        self.assertEqual(resp.status_code, 302)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Status.IN_PROGRESS)
+        self.assertEqual(ticket.assigned_to, admin_assignee)
+        self.assertEqual(ticket.reopen_count, 1)
+        history_types = list(
+            ticket.history.order_by('created_at', 'pk').values_list('action_type', flat=True)
+        )
+        self.assertEqual(history_types, [TicketActionType.RESOLUTION_REJECTED])
+
+    def test_reject_resolution_releases_agent_of_another_department_when_ticket_has_none(self):
+        temp_dept = self.create_department('Silinecek_BT')
+        assignee = self.create_user('aktarilan_ajan', Role.AGENT, temp_dept)
+        ticket = self.create_ticket(self.sender, temp_dept)
+        ticket.take_into_process(assignee)
+        ticket.mark_resolved('Cozuldu')
+
+        temp_dept.delete()
+        assignee.department = self.create_department('Yeni_BT')
+        assignee.save(update_fields=['department'])
+        self.client.force_login(assignee)
+        self.assertEqual(
+            self.client.get(reverse('tickets:ticket_detail', args=[ticket.pk])).status_code, 404,
+        )
+
+        self.client.force_login(self.sender)
+        self.client.post(
+            reverse('tickets:ticket_reject_resolution', args=[ticket.pk]),
+            {'reason': 'Hala devam ediyor'},
+        )
+        ticket.refresh_from_db()
+        self.assertEqual((ticket.status, ticket.assigned_to_id), (Status.OPEN, None))
+
     def test_work_duration_excludes_open_wait_after_unassigned_rejection(self):
         assignee = self.create_user('sure_ajani', Role.AGENT, self.dept)
         ticket = self._resolved_ticket(assignee)

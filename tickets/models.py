@@ -478,10 +478,11 @@ class Ticket(models.Model):
         from identity.models import Role, User
         if not self.assigned_to_id:
             return False
+        # Staff only see the tickets of their own department, so nobody but an admin
+        # can open a ticket whose department was deleted.
+        roles = (Role.AGENT, Role.MANAGER, Role.ADMIN) if self.department_id else (Role.ADMIN,)
         return User.objects.filter(
-            pk=self.assigned_to_id,
-            is_active=True,
-            role__in=(Role.AGENT, Role.MANAGER, Role.ADMIN),
+            pk=self.assigned_to_id, is_active=True, role__in=roles,
         ).exists()
 
     def reject_resolution(self, reason):
