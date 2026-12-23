@@ -731,3 +731,34 @@ class DepartmentDeletionTests(TestCase):
                 translation.gettext('İşlemdeki biletleri görüntüle'),
                 'View tickets in progress',
             )
+
+    def test_department_delete_page_shows_turkish_by_default_and_english_when_active(self):
+        Category.objects.create(department=self.dept, name='Yazilim')
+        Category.objects.create(department=self.dept, name='Donanim')
+        delete_url = reverse('departments:department_delete', kwargs={'pk': self.dept.pk})
+
+        tr_resp = self.client.get(delete_url)
+        self.assertEqual(tr_resp.status_code, 200)
+        self.assertContains(
+            tr_resp,
+            '<strong>"Destek"</strong> departmanını silmek istediğinize emin misiniz?',
+        )
+        self.assertContains(tr_resp, '2 kategori')
+        self.assertContains(tr_resp, '1 kişi')
+        self.assertNotContains(tr_resp, 'Are you sure you want to delete department')
+        self.assertNotContains(tr_resp, '2 categories')
+        self.assertNotContains(tr_resp, '2 items')
+        self.assertNotContains(tr_resp, '1 people')
+
+        with translation.override('en'):
+            en_resp = self.client.get(delete_url, HTTP_ACCEPT_LANGUAGE='en')
+        self.assertEqual(en_resp.status_code, 200)
+        self.assertContains(
+            en_resp,
+            'Are you sure you want to delete department <strong>"Destek"</strong>?',
+        )
+        self.assertContains(en_resp, '2 categories')
+        self.assertContains(en_resp, '1 people')
+        self.assertNotContains(en_resp, 'departmanını silmek istediğinize emin misiniz?')
+        self.assertNotContains(en_resp, '2 kategori')
+        self.assertNotContains(en_resp, '1 kişi')

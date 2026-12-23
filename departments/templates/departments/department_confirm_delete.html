@@ -15,7 +15,7 @@
             <div class="card-body p-4">
                 <div class="alert alert-danger mb-3">
                     <i class="bi bi-exclamation-triangle me-1"></i>
-                    {% blocktrans with name=department.name %}Are you sure you want to delete department <strong>"{{ name }}"</strong>?{% endblocktrans %}
+                    {% blocktrans with name=department.name %}<strong>"{{ name }}"</strong> departmanını silmek istediğinize emin misiniz?{% endblocktrans %}
                 </div>
 
                 <p class="text-muted small mb-3">
@@ -24,11 +24,11 @@
 
                 <div class="mb-3">
                     <small class="text-muted d-block">{% trans "Bağlı Kategoriler" %}</small>
-                    <span class="fw-medium">{% blocktrans with n=department.categories.count %}{{ n }} items{% endblocktrans %}</span>
+                    <span class="fw-medium">{% blocktrans with n=department.categories.count %}{{ n }} kategori{% endblocktrans %}</span>
                 </div>
                 <div class="mb-4">
                     <small class="text-muted d-block">{% trans "Bağlı Personel" %}</small>
-                    <span class="fw-medium">{% blocktrans with n=department.personnel.count %}{{ n }} people{% endblocktrans %}</span>
+                    <span class="fw-medium">{% blocktrans with n=department.personnel.count %}{{ n }} kişi{% endblocktrans %}</span>
                 </div>
 
                 {% if in_progress_count %}

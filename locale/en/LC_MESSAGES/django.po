@@ -79,7 +79,7 @@ msgstr "Delete Department"
 
 #, python-format
 msgid ""
-"Are you sure you want to delete department <strong>\"%(name)s\"</strong>?"
+"<strong>\"%(name)s\"</strong> departmanını silmek istediğinize emin misiniz?"
 msgstr ""
 "Are you sure you want to delete department <strong>\"%(name)s\"</strong>?"
 
@@ -96,14 +96,14 @@ msgid "Bağlı Kategoriler"
 msgstr "Linked Categories"
 
 #, python-format
-msgid "%(n)s items"
-msgstr "%(n)s items"
+msgid "%(n)s kategori"
+msgstr "%(n)s categories"
 
 msgid "Bağlı Personel"
 msgstr "Linked Personnel"
 
 #, python-format
-msgid "%(n)s people"
+msgid "%(n)s kişi"
 msgstr "%(n)s people"
 
 #, python-format
