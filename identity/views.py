@@ -24,6 +24,12 @@ from . import permissions
 from .audit import audit_log, AuditCategory
 from .locking import lock_active_admins_and_target, lock_username
 from .models import User, Role
+from .password_attempts import (
+    PASSWORD_CHANGE_FAILED_ACTION,
+    PROFILE_DELETE_FAILED_ACTION,
+    password_attempt_limit_reached,
+    record_failed_password_attempt,
+)
 from .registration import register_pending_user
 from .validators import normalize_phone, parse_pk
 from departments.models import Department
@@ -331,11 +337,19 @@ def password_change_view(request):
 
     with transaction.atomic():
         user = get_object_or_404(User.objects.select_for_update(of=('self',)), pk=request.user.pk, is_active=True)
+        if password_attempt_limit_reached(request, user):
+            messages.error(
+                request,
+                _('Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin.'),
+            )
+            return redirect('identity:profile')
         form = PasswordChangeForm(user=user, data=request.POST)
         if form.is_valid():
             form.save(commit=False)
             user.save(update_fields=['password'])
             audit_log(request, AuditCategory.AUTH, 'Şifre değiştirildi', target=user)
+        elif form.has_error('old_password', 'password_incorrect'):
+            record_failed_password_attempt(request, user, PASSWORD_CHANGE_FAILED_ACTION)
     if not form.errors:
         update_session_auth_hash(request, user)
         messages.success(request, 'Şifreniz başarıyla değiştirildi.')
@@ -357,7 +371,17 @@ def profile_delete_view(request):
     with transaction.atomic():
         active_admin_pks = lock_active_admins_and_target(request.user.pk)
         user = User.objects.select_for_update(of=('self',), no_key=True).get(pk=request.user.pk)
-        if not password or not user.check_password(password):
+        if password_attempt_limit_reached(request, user):
+            messages.error(
+                request,
+                _('Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin.'),
+            )
+            return redirect('identity:profile')
+        if not password:
+            messages.error(request, _('Mevcut şifreniz hatalı.'))
+            return redirect('identity:profile')
+        if not user.check_password(password):
+            record_failed_password_attempt(request, user, PROFILE_DELETE_FAILED_ACTION)
             messages.error(request, _('Mevcut şifreniz hatalı.'))
             return redirect('identity:profile')
         if user.pk in active_admin_pks and len(active_admin_pks) <= 1:

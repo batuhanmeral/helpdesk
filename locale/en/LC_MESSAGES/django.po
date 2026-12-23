@@ -1798,3 +1798,6 @@ msgid ""
 msgstr ""
 "PDF export supports at most %(limit)s rows. Please narrow the filters or "
 "use CSV or Excel."
+
+msgid "Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin."
+msgstr "Too many failed password attempts. Please try again in 15 minutes."

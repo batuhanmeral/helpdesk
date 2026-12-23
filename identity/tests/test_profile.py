@@ -1,3 +1,4 @@
+from datetime import timedelta
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -7,10 +8,16 @@ from django.contrib.messages.storage.fallback import FallbackStorage
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone, translation
 
 from identity.models import AuditLog, Role, User
+from identity.password_attempts import (
+    PASSWORD_ATTEMPT_LIMIT,
+    PASSWORD_CHANGE_FAILED_ACTION,
+    PROFILE_DELETE_FAILED_ACTION,
+)
 from identity.views import password_change_view, profile_update_view
 
 from .helpers import _make_image_bytes
@@ -45,7 +52,10 @@ class ProfileUpdateTests(TestCase):
         password_change_view(request)
         self.user.refresh_from_db()
         self.assertEqual(self.user.password, current.password)
-        self.assertFalse(AuditLog.objects.exists())
+        self.assertEqual(
+            list(AuditLog.objects.values_list('action', flat=True)),
+            [PASSWORD_CHANGE_FAILED_ACTION],
+        )
 
     def test_password_change_only_writes_password_and_preserves_current_session(self):
         self.client.force_login(self.user)
@@ -408,3 +418,347 @@ class ProfileUpdateTests(TestCase):
             self.user.refresh_from_db()
             self.assertEqual(self.user.first_name, 'AdminEdit2')
             self.assertEqual(self.user.avatar.name, 'avatars/old.gif')
+
+
+class CurrentPasswordAttemptLimitTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.current_pw = 'StrongPassword!23'
+        cls.new_pw = 'DifferentValid!348'
+        cls.user = User.objects.create_user(
+            username='pw_attempt_user',
+            password=cls.current_pw,
+            role=Role.EMPLOYEE,
+        )
+        cls.other_user = User.objects.create_user(
+            username='pw_attempt_other',
+            password=cls.current_pw,
+            role=Role.EMPLOYEE,
+        )
+        cls.change_url = reverse('identity:password_change')
+        cls.delete_url = reverse('identity:profile_delete')
+        cls.profile_url = reverse('identity:profile')
+
+    def test_sixth_try_with_correct_password_is_refused_in_password_change(self):
+        self.client.force_login(self.user)
+        wrong_passwords = [f'WrongCurrent!{i}99' for i in range(PASSWORD_ATTEMPT_LIMIT)]
+
+        for wrong_pw in wrong_passwords:
+            resp = self.client.post(
+                self.change_url,
+                {
+                    'old_password': wrong_pw,
+                    'new_password1': self.new_pw,
+                    'new_password2': self.new_pw,
+                },
+            )
+            self.assertRedirects(resp, self.profile_url)
+
+        logs = list(AuditLog.objects.filter(actor=self.user, category=AuditLog.Category.AUTH))
+        self.assertEqual(len(logs), PASSWORD_ATTEMPT_LIMIT)
+        for entry in logs:
+            self.assertEqual(entry.action, PASSWORD_CHANGE_FAILED_ACTION)
+            self.assertEqual(entry.target_repr, str(self.user))
+            for secret in [self.current_pw, self.new_pw, *wrong_passwords]:
+                self.assertNotIn(secret, entry.action)
+                self.assertNotIn(secret, entry.target_repr)
+
+        with patch.object(User, 'check_password', autospec=True, wraps=User.check_password) as spy_check:
+            sixth_resp = self.client.post(
+                self.change_url,
+                {
+                    'old_password': self.current_pw,
+                    'new_password1': self.new_pw,
+                    'new_password2': self.new_pw,
+                },
+            )
+        spy_check.assert_not_called()
+        self.assertRedirects(sixth_resp, self.profile_url)
+        msgs = [m.message for m in get_messages(sixth_resp.wsgi_request)]
+        self.assertIn(
+            'Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin.',
+            msgs,
+        )
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertTrue(self.user.check_password(self.current_pw))
+        self.assertFalse(self.user.check_password(self.new_pw))
+        self.assertEqual(AuditLog.objects.count(), PASSWORD_ATTEMPT_LIMIT)
+
+        with translation.override('en'):
+            self.assertEqual(
+                translation.gettext(
+                    'Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin.'
+                ),
+                'Too many failed password attempts. Please try again in 15 minutes.',
+            )
+
+    def test_sixth_try_with_correct_password_is_refused_in_profile_delete(self):
+        self.client.force_login(self.user)
+        wrong_passwords = [f'WrongDelete!{i}88' for i in range(PASSWORD_ATTEMPT_LIMIT)]
+
+        for wrong_pw in wrong_passwords:
+            resp = self.client.post(
+                self.delete_url,
+                {'password': wrong_pw},
+            )
+            self.assertRedirects(resp, self.profile_url)
+
+        logs = list(AuditLog.objects.filter(actor=self.user, category=AuditLog.Category.AUTH))
+        self.assertEqual(len(logs), PASSWORD_ATTEMPT_LIMIT)
+        for entry in logs:
+            self.assertEqual(entry.action, PROFILE_DELETE_FAILED_ACTION)
+            self.assertEqual(entry.target_repr, str(self.user))
+            for secret in [self.current_pw, *wrong_passwords]:
+                self.assertNotIn(secret, entry.action)
+                self.assertNotIn(secret, entry.target_repr)
+
+        with patch.object(User, 'check_password', autospec=True, wraps=User.check_password) as spy_check:
+            sixth_resp = self.client.post(
+                self.delete_url,
+                {'password': self.current_pw},
+            )
+        spy_check.assert_not_called()
+        self.assertRedirects(sixth_resp, self.profile_url)
+        msgs = [m.message for m in get_messages(sixth_resp.wsgi_request)]
+        self.assertIn(
+            'Çok fazla hatalı şifre denemesi. Lütfen 15 dakika sonra tekrar deneyin.',
+            msgs,
+        )
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertTrue(self.user.check_password(self.current_pw))
+        self.assertIn('_auth_user_id', self.client.session)
+        self.assertEqual(AuditLog.objects.count(), PASSWORD_ATTEMPT_LIMIT)
+
+    def test_attempts_in_both_views_add_up_and_other_user_is_not_affected(self):
+        self.client.force_login(self.user)
+
+        for idx in range(3):
+            self.client.post(
+                self.change_url,
+                {
+                    'old_password': f'WrongMixChange!{idx}',
+                    'new_password1': self.new_pw,
+                    'new_password2': self.new_pw,
+                },
+            )
+        for idx in range(2):
+            self.client.post(
+                self.delete_url,
+                {'password': f'WrongMixDelete!{idx}'},
+            )
+
+        self.assertEqual(AuditLog.objects.filter(actor=self.user).count(), PASSWORD_ATTEMPT_LIMIT)
+
+        refused_change = self.client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+        )
+        self.assertRedirects(refused_change, self.profile_url)
+        refused_delete = self.client.post(self.delete_url, {'password': self.current_pw})
+        self.assertRedirects(refused_delete, self.profile_url)
+
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertTrue(self.user.check_password(self.current_pw))
+        self.assertEqual(AuditLog.objects.filter(actor=self.user).count(), PASSWORD_ATTEMPT_LIMIT)
+
+        other_client = Client()
+        other_client.force_login(self.other_user)
+        ok_change = other_client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+        )
+        self.assertRedirects(ok_change, self.profile_url)
+        self.other_user.refresh_from_db()
+        self.assertTrue(self.other_user.check_password(self.new_pw))
+
+        ok_delete = other_client.post(self.delete_url, {'password': self.new_pw})
+        self.assertEqual(ok_delete.status_code, 302)
+        self.assertEqual(ok_delete['Location'], reverse('identity:login'))
+        self.other_user.refresh_from_db()
+        self.assertFalse(self.other_user.is_active)
+
+    def test_attempts_older_than_fifteen_minutes_do_not_count(self):
+        self.client.force_login(self.user)
+        for idx in range(3):
+            self.client.post(
+                self.change_url,
+                {
+                    'old_password': f'OldAttempt!{idx}',
+                    'new_password1': self.new_pw,
+                    'new_password2': self.new_pw,
+                },
+            )
+        for idx in range(2):
+            self.client.post(self.delete_url, {'password': f'OldDelete!{idx}'})
+
+        self.assertEqual(AuditLog.objects.filter(actor=self.user).count(), PASSWORD_ATTEMPT_LIMIT)
+
+        oldest_pk = AuditLog.objects.filter(actor=self.user).order_by('pk').values_list('pk', flat=True).first()
+        AuditLog.objects.filter(pk=oldest_pk).update(
+            created_at=timezone.now() - timedelta(minutes=15, seconds=1),
+        )
+
+        change_resp = self.client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+        )
+        self.assertRedirects(change_resp, self.profile_url)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.new_pw))
+
+        # One more wrong attempt brings recent failures back to 5; aging all of them unblocks delete.
+        self.client.post(self.delete_url, {'password': 'WrongAgain!99'})
+        blocked_delete = self.client.post(self.delete_url, {'password': self.new_pw})
+        self.assertRedirects(blocked_delete, self.profile_url)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+
+        AuditLog.objects.filter(actor=self.user).update(
+            created_at=timezone.now() - timedelta(minutes=16),
+        )
+        delete_resp = self.client.post(self.delete_url, {'password': self.new_pw})
+        self.assertEqual(delete_resp.status_code, 302)
+        self.assertEqual(delete_resp['Location'], reverse('identity:login'))
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_empty_and_weak_or_mismatching_new_passwords_do_not_count(self):
+        self.client.force_login(self.user)
+
+        for _ in range(PASSWORD_ATTEMPT_LIMIT + 1):
+            self.client.post(
+                self.change_url,
+                {
+                    'old_password': '',
+                    'new_password1': self.new_pw,
+                    'new_password2': self.new_pw,
+                },
+            )
+            self.client.post(self.delete_url, {'password': ''})
+            self.client.post(self.delete_url, {})
+            self.client.post(
+                self.change_url,
+                {
+                    'old_password': self.current_pw,
+                    'new_password1': '12345678',
+                    'new_password2': '12345678',
+                },
+            )
+            self.client.post(
+                self.change_url,
+                {
+                    'old_password': self.current_pw,
+                    'new_password1': self.new_pw,
+                    'new_password2': 'MismatchValid!999',
+                },
+            )
+
+        self.assertFalse(AuditLog.objects.exists())
+
+        ok_resp = self.client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+        )
+        self.assertRedirects(ok_resp, self.profile_url)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.new_pw))
+
+    def test_under_limit_correct_password_still_works_in_both_views(self):
+        self.client.force_login(self.user)
+        for idx in range(PASSWORD_ATTEMPT_LIMIT - 1):
+            if idx % 2 == 0:
+                self.client.post(
+                    self.change_url,
+                    {
+                        'old_password': f'UnderLimit!{idx}',
+                        'new_password1': self.new_pw,
+                        'new_password2': self.new_pw,
+                    },
+                )
+            else:
+                self.client.post(self.delete_url, {'password': f'UnderLimit!{idx}'})
+
+        self.assertEqual(AuditLog.objects.filter(actor=self.user).count(), PASSWORD_ATTEMPT_LIMIT - 1)
+        change_resp = self.client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+        )
+        self.assertRedirects(change_resp, self.profile_url)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.new_pw))
+
+        self.client.force_login(self.other_user)
+        for idx in range(PASSWORD_ATTEMPT_LIMIT - 1):
+            self.client.post(self.delete_url, {'password': f'OtherUnderLimit!{idx}'})
+
+        self.assertEqual(
+            AuditLog.objects.filter(actor=self.other_user).count(),
+            PASSWORD_ATTEMPT_LIMIT - 1,
+        )
+        delete_resp = self.client.post(self.delete_url, {'password': self.current_pw})
+        self.assertEqual(delete_resp.status_code, 302)
+        self.assertEqual(delete_resp['Location'], reverse('identity:login'))
+        self.other_user.refresh_from_db()
+        self.assertFalse(self.other_user.is_active)
+
+    def _wrong_attempts(self, client, **extra):
+        for idx in range(PASSWORD_ATTEMPT_LIMIT):
+            client.post(self.delete_url, {'password': f'WrongOwner!{idx}'}, **extra)
+
+    def _change_password(self, client, **extra):
+        client.post(
+            self.change_url,
+            {
+                'old_password': self.current_pw,
+                'new_password1': self.new_pw,
+                'new_password2': self.new_pw,
+            },
+            **extra,
+        )
+        self.user.refresh_from_db()
+        return self.user.check_password(self.new_pw)
+
+    def test_attempts_from_another_address_do_not_block_the_owner(self):
+        stolen = Client()
+        stolen.force_login(self.user)
+        self.client.force_login(self.user)
+        self._wrong_attempts(stolen, REMOTE_ADDR='198.51.100.7')
+
+        self.assertFalse(self._change_password(stolen, REMOTE_ADDR='198.51.100.7'))
+        self.assertTrue(self._change_password(self.client, REMOTE_ADDR='203.0.113.9'))
+
+    def test_logging_in_again_starts_a_new_count(self):
+        self.client.force_login(self.user)
+        self._wrong_attempts(self.client)
+        self.assertFalse(self._change_password(self.client))
+
+        self.client.logout()
+        self.client.post(
+            reverse('identity:login'), {'username': self.user.username, 'password': self.current_pw},
+        )
+        self.assertTrue(self._change_password(self.client))

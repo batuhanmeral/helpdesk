@@ -9,6 +9,7 @@ from django.urls import reverse
 from django.utils import translation
 
 from identity.models import AuditLog, Role, User
+from identity.password_attempts import PROFILE_DELETE_FAILED_ACTION
 from identity.views import UserCreateForm, UserUpdateForm
 
 
@@ -486,7 +487,11 @@ class AdminPasswordResetFormsAuditAndStaffTests(TestCase):
             self.assertIn('_auth_user_id', self.client.session)
             msgs = [m.message for m in get_messages(bad_resp.wsgi_request)]
             self.assertTrue(msgs)
-        self.assertEqual(AuditLog.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.filter(category=AuditLog.Category.USER).count(), 0)
+        self.assertEqual(
+            list(AuditLog.objects.filter(category=AuditLog.Category.AUTH).values_list('action', flat=True)),
+            [PROFILE_DELETE_FAILED_ACTION],
+        )
 
         ok_resp = self.client.post(
             reverse('identity:profile_delete'),
