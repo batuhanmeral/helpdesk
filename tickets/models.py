@@ -20,6 +20,9 @@ class Status(models.TextChoices):
     ESCALATED = 'ESCALATED', _('Eskalasyon')
 
 
+# A resolved ticket returns to its assignee when the requester rejects the resolution.
+ASSIGNEE_VISIBLE_STATUSES = (Status.IN_PROGRESS, Status.RESOLVED)
+
 MAX_REOPENS = 2
 AUTO_CLOSE_DAYS = 3
 
@@ -63,10 +66,17 @@ class TicketQuerySet(models.QuerySet):
             return self.none()
         if user.role == Role.ADMIN:
             return self
-        own = models.Q(sender=user)
-        if user.role in (Role.AGENT, Role.MANAGER) and user.department_id:
-            return self.filter(own | models.Q(department_id=user.department_id))
-        return self.filter(own)
+        query = models.Q(sender=user)
+        if user.role in (Role.AGENT, Role.MANAGER):
+            # Staff who moved to another department keep the tickets they work on.
+            query |= models.Q(
+                assigned_to=user,
+                status__in=ASSIGNEE_VISIBLE_STATUSES,
+                department__isnull=False,
+            )
+            if user.department_id:
+                query |= models.Q(department_id=user.department_id)
+        return self.filter(query)
 
 
 class Ticket(models.Model):

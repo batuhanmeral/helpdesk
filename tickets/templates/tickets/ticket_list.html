@@ -243,8 +243,10 @@
                     <tr>
                         {% if can_bulk_action %}
                             <td>
+                                {% if user.role == 'ADMIN' or ticket.department_id == user.department_id %}
                                 <input type="checkbox" name="ticket_ids" value="{{ ticket.pk }}"
                                        class="form-check-input ticket-row-check" form="ticket-bulk-form">
+                                {% endif %}
                             </td>
                         {% endif %}
                         <td>

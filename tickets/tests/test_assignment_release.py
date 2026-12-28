@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from identity.models import Role, User
 from notifications.models import Notification
-from tickets.models import Status, TicketActionType, TicketHistory
+from tickets.models import Status, Ticket, TicketActionType, TicketComment, TicketHistory
 
 from .factories import TicketFactoryMixin
 
@@ -63,6 +63,187 @@ class DemotedResolvePermissionTests(TicketFactoryMixin, TestCase):
             {'resolution_note': 'Diger departmandan cozuldu'},
         )
         self.assertEqual(resp.status_code, 302)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Status.RESOLVED)
+
+    def test_moved_staff_visibility_and_comments(self):
+        cases = (
+            ('agent_other_dept', Role.AGENT, self.other_dept),
+            ('agent_no_dept', Role.AGENT, None),
+            ('manager_other_dept', Role.MANAGER, self.other_dept),
+            ('manager_no_dept', Role.MANAGER, None),
+        )
+        for label, role, current_dept in cases:
+            with self.subTest(case=label):
+                moved = self.create_user(f'moved_{label}', role, current_dept)
+                assigned_ticket = self.create_ticket(
+                    self.sender, self.dept,
+                    assigned_to=moved,
+                    status=Status.IN_PROGRESS,
+                )
+                TicketComment.objects.create(
+                    ticket=assigned_ticket,
+                    author=self.agent,
+                    content='Internal note for old department',
+                    is_internal=True,
+                )
+                open_old = self.create_ticket(
+                    self.sender, self.dept, status=Status.OPEN,
+                )
+                closed_old = self.create_ticket(
+                    self.sender, self.dept,
+                    assigned_to=moved,
+                    status=Status.CLOSED,
+                )
+                colleague_in_progress = self.create_ticket(
+                    self.sender, self.dept,
+                    assigned_to=self.agent,
+                    status=Status.IN_PROGRESS,
+                )
+                deptless_assigned = self.create_ticket(
+                    self.sender, None,
+                    assigned_to=moved,
+                    status=Status.IN_PROGRESS,
+                )
+
+                self.client.force_login(moved)
+
+                list_resp = self.client.get(reverse('tickets:ticket_list'))
+                self.assertEqual(list_resp.status_code, 200)
+                list_tickets = list(list_resp.context['tickets'])
+                self.assertEqual(list_tickets, [assigned_ticket])
+                for hidden in (open_old, closed_old, colleague_in_progress, deptless_assigned):
+                    self.assertNotIn(hidden, list_tickets)
+
+                kanban_resp = self.client.get(reverse('tickets:kanban'))
+                self.assertEqual(kanban_resp.status_code, 200)
+                self.assertEqual(list(kanban_resp.context['in_progress_tickets']), [assigned_ticket])
+                self.assertEqual(list(kanban_resp.context['open_tickets']), [])
+                self.assertEqual(list(kanban_resp.context['resolved_tickets']), [])
+
+                for hidden in (open_old, closed_old, colleague_in_progress, deptless_assigned):
+                    self.assertEqual(
+                        self.client.get(reverse('tickets:ticket_detail', args=[hidden.pk])).status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        self.client.post(
+                            reverse('tickets:ticket_add_comment', args=[hidden.pk]),
+                            {'content': 'Should fail'},
+                        ).status_code,
+                        403,
+                    )
+
+                detail_url = reverse('tickets:ticket_detail', args=[assigned_ticket.pk])
+                detail_resp = self.client.get(detail_url)
+                self.assertEqual(detail_resp.status_code, 200)
+                self.assertEqual(list(detail_resp.context['comments']), [])
+                self.assertFalse(detail_resp.context['can_post_internal'])
+                self.assertEqual(detail_resp.context['internal_note_count'], 0)
+                self.assertNotContains(detail_resp, 'Internal note for old department')
+                self.assertContains(
+                    detail_resp, reverse('tickets:ticket_resolve', args=[assigned_ticket.pk]),
+                )
+                self.assertContains(
+                    detail_resp, reverse('tickets:ticket_add_comment', args=[assigned_ticket.pk]),
+                )
+                self.assertNotContains(detail_resp, 'id="is-internal-toggle"')
+                self.assertNotContains(
+                    detail_resp, reverse('tickets:ticket_transfer', args=[assigned_ticket.pk]),
+                )
+                self.assertNotContains(
+                    detail_resp, reverse('tickets:ticket_assign', args=[assigned_ticket.pk]),
+                )
+                self.assertNotContains(
+                    detail_resp, reverse('tickets:ticket_delete', args=[assigned_ticket.pk]),
+                )
+
+                internal_resp = self.client.post(
+                    reverse('tickets:ticket_add_comment', args=[assigned_ticket.pk]),
+                    {'content': 'New internal note', 'is_internal': '1'},
+                )
+                self.assertEqual(internal_resp.status_code, 403)
+                self.assertFalse(
+                    TicketComment.objects.filter(ticket=assigned_ticket, author=moved).exists(),
+                )
+
+                public_resp = self.client.post(
+                    reverse('tickets:ticket_add_comment', args=[assigned_ticket.pk]),
+                    {'content': 'Public comment from moved staff'},
+                )
+                self.assertRedirects(public_resp, detail_url)
+                detail_after_comment = self.client.get(detail_url)
+                self.assertEqual(
+                    [c.content for c in detail_after_comment.context['comments']],
+                    ['Public comment from moved staff'],
+                )
+
+                resolve_resp = self.client.post(
+                    reverse('tickets:ticket_resolve', args=[assigned_ticket.pk]),
+                    {'resolution_note': 'Resolved after department move'},
+                )
+                self.assertRedirects(resolve_resp, detail_url)
+                assigned_ticket.refresh_from_db()
+                self.assertEqual(assigned_ticket.status, Status.RESOLVED)
+                kanban_after = self.client.get(reverse('tickets:kanban'))
+                self.assertEqual(list(kanban_after.context['resolved_tickets']), [assigned_ticket])
+
+                Ticket.objects.filter(pk=assigned_ticket.pk).update(status=Status.CLOSED)
+                self.assertEqual(self.client.get(detail_url).status_code, 404)
+
+    def test_moved_manager_gets_no_bulk_checkbox_for_a_ticket_of_the_old_department(self):
+        manager = self.create_user('moved_bulk_manager', Role.MANAGER, self.other_dept)
+        old = self.create_ticket(
+            self.sender, self.dept, assigned_to=manager, status=Status.IN_PROGRESS,
+        )
+        own = self.create_ticket(self.sender, self.other_dept)
+        self.client.force_login(manager)
+        resp = self.client.get(reverse('tickets:ticket_list'))
+        self.assertContains(resp, f'name="ticket_ids" value="{own.pk}"')
+        self.assertContains(resp, reverse('tickets:ticket_detail', args=[old.pk]))
+        self.assertNotContains(resp, f'name="ticket_ids" value="{old.pk}"')
+
+    def test_employee_assigned_in_progress_ticket_stays_hidden(self):
+        for label, emp_dept in (('same_dept', self.dept), ('other_dept', self.other_dept), ('no_dept', None)):
+            with self.subTest(case=label):
+                emp = self.create_user(f'assigned_emp_{label}', Role.EMPLOYEE, emp_dept)
+                ticket = self.create_ticket(
+                    self.sender, self.dept, assigned_to=emp, status=Status.IN_PROGRESS,
+                )
+                self.assertFalse(Ticket.objects.visible_to(emp).filter(pk=ticket.pk).exists())
+
+                self.client.force_login(emp)
+                list_resp = self.client.get(reverse('tickets:ticket_list'))
+                self.assertEqual(list_resp.status_code, 200)
+                self.assertNotIn(ticket, list(list_resp.context['tickets']))
+
+                kanban_resp = self.client.get(reverse('tickets:kanban'))
+                self.assertEqual(kanban_resp.status_code, 200)
+                self.assertNotIn(ticket, list(kanban_resp.context['in_progress_tickets']))
+
+                self.assertEqual(
+                    self.client.get(reverse('tickets:ticket_detail', args=[ticket.pk])).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        reverse('tickets:ticket_add_comment', args=[ticket.pk]),
+                        {'content': 'Employee reply'},
+                    ).status_code,
+                    403,
+                )
+
+    def test_same_department_agent_redirected_to_detail_after_resolving(self):
+        ticket = self.create_ticket(
+            self.sender, self.dept, assigned_to=self.agent, status=Status.IN_PROGRESS,
+        )
+
+        self.client.force_login(self.agent)
+        resp = self.client.post(
+            reverse('tickets:ticket_resolve', args=[ticket.pk]),
+            {'resolution_note': 'Resolved in own department'},
+        )
+        self.assertRedirects(resp, reverse('tickets:ticket_detail', args=[ticket.pk]))
         ticket.refresh_from_db()
         self.assertEqual(ticket.status, Status.RESOLVED)
 

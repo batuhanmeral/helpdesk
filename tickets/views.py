@@ -19,8 +19,8 @@ from django.db.models.functions import Coalesce
 
 from .business_hours import add_business_hours
 from .models import (
-    SLA_HOURS, Ticket, Status, Priority, TicketHistory, TicketActionType, TicketComment,
-    TicketAttachment, Tag, CannedResponse,
+    ASSIGNEE_VISIBLE_STATUSES, SLA_HOURS, Ticket, Status, Priority, TicketHistory, TicketActionType,
+    TicketComment, TicketAttachment, Tag, CannedResponse,
 )
 from notifications.models import Notification
 from identity.models import Role, User as UserModel
@@ -142,6 +142,15 @@ def _departmentless_staff(user, ticket):
     return (
         user.role in (Role.AGENT, Role.MANAGER) and user.pk != ticket.sender_id
         and user.department_id is None and ticket.department_id is None
+    )
+
+
+def _is_active_assignee(user, ticket):
+    return (
+        user.role in (Role.AGENT, Role.MANAGER)
+        and ticket.assigned_to_id == user.pk
+        and ticket.status in ASSIGNEE_VISIBLE_STATUSES
+        and ticket.department_id is not None
     )
 
 
@@ -957,7 +966,11 @@ def ticket_add_comment_view(request, pk):
     if user.role == Role.ADMIN:
         pass
     elif user.role in (Role.AGENT, Role.MANAGER):
-        if not _same_department(user, ticket) and ticket.sender != user:
+        if (
+            not _same_department(user, ticket)
+            and ticket.sender != user
+            and not _is_active_assignee(user, ticket)
+        ):
             return HttpResponseForbidden('Bu bilete yorum yapamazsınız.')
     elif ticket.sender != user:
         return HttpResponseForbidden('Bu bilete yorum yapamazsınız.')
